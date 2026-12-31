@@ -1,11 +1,11 @@
 import { type PluginScreenProps, useComposers } from "@getpaseo/plugin/client";
-import { AgentChat } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { PanResponder, View } from "react-native";
 import { attentionOf, type Project } from "../shared/model";
 import { openProject, projectAction, saveDraft, takeDraft } from "../shared/rpc";
 import { EarlierList } from "./cards";
+import { Chat } from "./chat";
 import { Overview, ThreadView } from "./overview";
 import { Screen } from "./screen";
 import { Settings } from "./settings";
@@ -191,5 +191,5 @@ function Conversation({ project }: { project: Project }) {
   const agentId = opened.data?.agentId ?? project.coordinatorAgentId;
   if (opened.isError) return <View style={{ flex: 1 }}><Empty icon="CircleAlert" title="The conversation could not open" body={errorText(opened.error)}><Button title="Try again" onPress={() => void opened.refetch()} /></Empty></View>;
   if (!agentId) return locked ? <View style={{ flex: 1 }} /> : <Loader label="Starting the project" />;
-  return <View style={{ flex: 1, minHeight: 0 }}><KeepDraft projectId={project.id} agentId={agentId} /><AgentChat agentId={agentId} composer={locked ? false : { controls: "all", placeholder: compact ? "Hand off work, or ask" : "Describe work to hand off, or ask a question" }} /></View>;
+  return <View style={{ flex: 1, minHeight: 0 }}><KeepDraft projectId={project.id} agentId={agentId} /><Chat projectId={project.id} agentId={agentId} composer={locked ? false : { controls: "all", placeholder: compact ? "Hand off work, or ask" : "Describe work to hand off, or ask a question" }} /></View>;
 }

@@ -1,5 +1,5 @@
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
-import { AgentChat, Icon, Markdown, ProviderIcon } from "@getpaseo/plugin/client/ui";
+import { Icon, Markdown, ProviderIcon } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 import { View } from "react-native";
@@ -8,6 +8,7 @@ import {
   addContextPath, listContext, readContext, removeContext, renameThread, rerouteThread, saveSchedule, scheduleAction, threadAction, uploadContext,
 } from "../shared/rpc";
 import { agentItems, useRoster } from "./agent-picker";
+import { Chat } from "./chat";
 import { describeCron } from "./cron-text";
 import { app, errorText, setView, showThread, type Tab, useStore, useThread, useThreads, useView } from "./store";
 import { ago, Button, Dialog, Empty, Field, IconButton, Label, Loader, Menu, type MenuItem, Page, Press, StatusMark, statusText, useCall, useUi, when } from "./ui";
@@ -197,7 +198,7 @@ export function ThreadView({ threadId, navigation, onBack }: { threadId: string;
         ) : null}
       </View>
       {item.agentId ? (
-        <View style={{ flex: 1, minHeight: 0 }}><AgentChat agentId={item.agentId} composer={locked ? false : { controls: "all", placeholder: "Message this thread" }} /></View>
+        <View style={{ flex: 1, minHeight: 0 }}><Chat projectId={item.projectId} threadId={item.id} agentId={item.agentId} composer={locked ? false : { controls: "all", placeholder: "Message this thread" }} /></View>
       ) : item.status === "failed" ? <Empty icon="CircleAlert" title="The thread could not start" body={item.error ?? "Try again."} /> : <Loader label="Setting up the thread" />}
     </View>
   );

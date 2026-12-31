@@ -101,6 +101,21 @@ export function watchScreen(listener: () => void) {
 }
 export const isCovered = () => current === null;
 
+/** Calls `listener` when one of this plugin's screens opens. */
+export const onPluginScreen = (listener: () => void) => watchScreen(() => void (current && listener()));
+
+/**
+ * Opens a conversation again after Paseo left it for a file. That took every screen of this plugin off
+ * the history, so the one that Back leads to goes on first.
+ */
+export function reopen({ projectId, threadId }: { projectId: string; threadId?: string }) {
+  if (!host) return;
+  setView(projectId, { settings: false, threadOnly: false });
+  if (!threadId) host.openScreen({ screenId: "projects" });
+  host.openScreen({ screenId: "project", params: { projectId } });
+  if (threadId) host.openScreen({ screenId: "thread", params: { projectId, threadId } });
+}
+
 function openProjectScreen(projectId: string, compact: boolean) {
   // Opening a screen always adds one to the history, even the same one. Phones need that to close the sidebar.
   if (!compact && current?.screenId === "project" && current.params.projectId === projectId) return;
