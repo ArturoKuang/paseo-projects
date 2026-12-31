@@ -1,0 +1,10 @@
+{
+  "id": "projects",
+  "name": "Projects",
+  "description": "Hand off a goal. A coordinator splits it into threads and routes each one to the best agent you have.",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.22.4",
+    "app": ">=0.22.1"
+  }
+}
