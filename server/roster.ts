@@ -53,6 +53,32 @@ export function tightest(windows: readonly Window[], model: string) {
   return found;
 }
 
+/** Whose quota a model counts against. OpenCode and Pi can run on the Claude and Codex logins. */
+export function usageSource(provider: string, model: string) {
+  const vendor = model.includes("/") ? model.split("/")[0] : "";
+  if (provider === "opencode" || provider === "pi") {
+    if (vendor.startsWith("openai")) return "codex";
+    if (provider === "pi" && vendor === "anthropic") return "claude";
+    return vendor || provider;
+  }
+  return provider;
+}
+
+/**
+ * When a refused turn can be tried again. `reset` is when the exhausted window resets, or null when
+ * this reading shows none: Paseo's readings can be five minutes old. `guess` suits that case.
+ */
+export function retryAfter(windows: readonly Window[], model: string) {
+  const limit = tightest(windows, model);
+  // A minute of slack past the reset.
+  const reset = limit && limit.remainingPct <= 2 && limit.resetsAt ? Date.parse(limit.resetsAt) + 60_000 : null;
+  const resets = windows
+    .filter((window) => windowApplies(window.label, model) && window.resetsAt)
+    .map((window) => Date.parse(window.resetsAt ?? "") + 60_000)
+    .filter((time) => time > Date.now());
+  return { reset, guess: Math.min(Date.now() + 3600_000, ...resets) };
+}
+
 type Mode = { id: string; permissionTier?: string; isUnattended?: boolean };
 const MODE_IDS = {
   auto: ["auto-review", "auto", "smart"],
@@ -67,6 +93,12 @@ export function modeFor(modes: readonly Mode[], permission: Project["permission"
 }
 
 const MAX_MODELS = 6;
+
+type Usage = Awaited<ReturnType<PaseoApi["providers"]["listUsage"]>>["providers"];
+function windowsOf(usage: Usage, provider: string, model: string) {
+  const source = usageSource(provider, model);
+  return usage.filter((item) => item.providerId === source).flatMap((item) => item.windows);
+}
 
 export function createRoster(paseo: PaseoApi) {
   let usageCache: { at: number; value: Awaited<ReturnType<PaseoApi["providers"]["listUsage"]>> | null } = {
@@ -105,7 +137,7 @@ export function createRoster(paseo: PaseoApi) {
     }) {
       const definition = input.provider.models?.find((model) => model.id === input.model);
       const limit = tightest(
-        limits.filter((item) => item.providerId === input.provider.provider).flatMap((item) => item.windows),
+        windowsOf(limits, input.provider.provider, input.model),
         input.model,
       );
       const defaultNotes = input.notes?.trim() || strengthsOf(input.model, definition?.label ?? input.label);
@@ -184,14 +216,12 @@ export function createRoster(paseo: PaseoApi) {
     return { ...pick, modeId: modeFor(provider?.modes ?? [], permission, provider?.defaultModeId) };
   }
 
-  /** When the provider's exhausted window resets, or null when none is exhausted. */
-  async function resetTime(provider: string, model: string): Promise<string | null> {
+  /** Reads the provider's usage again and says when a refused turn can be tried again. */
+  async function retryTimes(provider: string, model: string) {
     usageCache.at = 0;
-    const windows = (await usage()).filter((item) => item.providerId === provider).flatMap((item) => item.windows);
-    const limit = tightest(windows, model);
-    return limit && limit.remainingPct <= 2 ? limit.resetsAt : null;
+    return retryAfter(windowsOf(await usage(), provider, model), model);
   }
 
-  return { list, match, complete, resetTime };
+  return { list, match, complete, retryTimes };
 }
 export type Roster = ReturnType<typeof createRoster>;

@@ -1,28 +1,29 @@
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { useState } from "react";
-import { ScrollView, View } from "react-native";
+import { View } from "react-native";
 import { adoptAgent, sendToProject } from "../shared/rpc";
-import { app, setState, useProjects } from "./store";
-import { Button, Empty, Label, Press, ProjectMark, Themed, useCall, useUi } from "./ui";
+import { Screen } from "./screen";
+import { app, setState, showProject, useProjects } from "./store";
+import { Button, Empty, Label, Page, Press, ProjectMark, useCall, useUi } from "./ui";
 
 /** Picks the project that an existing chat moves into, or that a message goes to. */
 export function AddScreen({ theme, layout, params }: PluginScreenProps) {
-  return <Themed theme={theme} compact={layout.compact}><Pick agentId={params.agentId} title={params.title} text={params.text} /></Themed>;
+  return <Screen theme={theme} layout={layout}><Pick agentId={params.agentId} title={params.title} text={params.text} /></Screen>;
 }
 
 function Pick({ agentId, title, text }: { agentId?: string; title?: string; text?: string }) {
   const projects = useProjects().filter((item) => !item.archivedAt);
   const call = useCall();
-  const { colors, compact } = useUi();
+  const { compact } = useUi();
   const [busy, setBusy] = useState(false);
   async function choose(projectId: string) {
     setBusy(true);
     const result = agentId ? await call(adoptAgent, { projectId, agentId }, "Moved into the project") : await call(sendToProject, { projectId, text: text ?? "" }, "Sent");
     setBusy(false);
-    if (result) app().openScreen({ screenId: "project", params: { projectId } });
+    if (result) showProject(projectId, compact);
   }
   return (
-    <ScrollView style={{ flex: 1, backgroundColor: colors.surface0 }} contentContainerStyle={{ padding: compact ? 14 : 28, alignItems: "center" }}>
+    <Page style={{ padding: compact ? 14 : 28, alignItems: "center" }}>
       <View style={{ width: "100%", maxWidth: 560, gap: 6 }}>
         <Label tone="muted" style={{ marginBottom: 8 }}>{agentId ? `“${title || "This chat"}” becomes a thread of the project you choose. It keeps its history and folder.` : `Send to a project: “${text}”`}</Label>
         {projects.map((item) => (
@@ -33,6 +34,6 @@ function Pick({ agentId, title, text }: { agentId?: string; title?: string; text
         ))}
         {projects.length === 0 ? <Empty icon="Layers" title="No projects yet" body="Create a project first."><Button title="New project" primary onPress={() => { app().openScreen({ screenId: "projects" }); setState({ creating: true }); }} /></Empty> : null}
       </View>
-    </ScrollView>
+    </Page>
   );
 }

@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describeCron } from "../client/cron-text";
 import { nextRun } from "../server/cron";
+import { createFiles } from "../server/files";
 import { summarize } from "../server/pull-requests";
-import { modeFor, strengthsOf, tightest, windowApplies } from "../server/roster";
+import { modeFor, retryAfter, strengthsOf, tightest, usageSource, windowApplies } from "../server/roster";
+import { summaryOf } from "../server/text";
 import { readEvents } from "../shared/events";
 import { attentionOf, groupOf, type Project, type Thread } from "../shared/model";
 
@@ -34,6 +39,20 @@ test("a usage window limits only the models it names", () => {
   assert.equal(tightest(windows, "claude-opus-5-6")?.remainingPct, 60);
   assert.equal(tightest(windows, "claude-fable-5-2")?.remainingPct, 5);
   assert.equal(tightest([], "x"), null);
+  // Exhausted: its own reset. Not shown as exhausted yet: the next reset within the hour, else an hour.
+  const soon = new Date(Date.now() + 600_000).toISOString();
+  const minutes = (time: number) => Math.round((time - Date.now()) / 60_000);
+  assert.equal(minutes(retryAfter([{ label: "Session", remainingPct: 0, resetsAt: later }], "x").reset ?? 0), 61);
+  assert.deepEqual([retryAfter([{ label: "Session", remainingPct: 20, resetsAt: soon }], "x")].map(({ reset, guess }) => [reset, minutes(guess)]), [[null, 11]]);
+  assert.equal(minutes(retryAfter([], "x").guess), 60);
+});
+
+test("a model counts against the login it runs on", () => {
+  assert.equal(usageSource("claude", "claude-opus-5-6"), "claude");
+  assert.equal(usageSource("opencode", "openai/gpt-5"), "codex");
+  assert.equal(usageSource("opencode", "opencode-go/kimi"), "opencode-go");
+  assert.equal(usageSource("pi", "anthropic/claude-opus-5-6"), "claude");
+  assert.equal(usageSource("opencode", "anthropic/claude-opus-5-6"), "anthropic");
 });
 
 test("strengths and modes", () => {
@@ -62,6 +81,8 @@ test("messages the plugin sent split into parts", () => {
   assert.deepEqual(parts.map((part) => part.kind), ["report", "text", "message"]);
   assert.deepEqual(parts[0], { kind: "report", thread: "t1", title: "Fix tax", status: "finished" });
   assert.deepEqual(readEvents("<project-brief>secret</project-brief>go"), [{ kind: "text", text: "go" }]);
+  assert.deepEqual(readEvents('<project-event type="moved">x</project-event>'), [{ kind: "note", text: "Chat moved in" }]);
+  assert.deepEqual(readEvents('<project-event type="notes">x</project-event>'), []);
 });
 
 test("threads group by what they need", () => {
@@ -77,4 +98,27 @@ test("threads group by what they need", () => {
   assert.equal(attentionOf(project, []), "unread");
   assert.equal(attentionOf(project, [thread({ status: "waiting" })]), "waiting");
   assert.equal(attentionOf({ ...project, lastSeenAt: "2026-03" }, []), null);
+});
+
+test("a memory save from an old copy is refused", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "projects-memory-"));
+  try {
+    const files = createFiles((id) => path.join(root, id));
+    await files.remember("p", "decisions", "first", "what was decided");
+    const base = (await files.listMemory("p")).find((file) => file.name === "decisions.md")!.modifiedAt;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    await files.remember("p", "decisions", "second", "what was decided");
+    await assert.rejects(files.saveMemory("p", "decisions.md", "mine", base), /changed while you were editing/);
+    assert.equal(await readFile(path.join(root, "p/memory/decisions.md"), "utf8"), "second\n");
+    const fresh = (await files.listMemory("p")).find((file) => file.name === "decisions.md")!.modifiedAt;
+    await files.saveMemory("p", "decisions.md", "mine", fresh);
+    assert.match((await files.listMemory("p"))[0].text, /\(decisions\.md\)/);
+  } finally {
+    await rm(root, { recursive: true });
+  }
+});
+
+test("a summary drops Markdown marks but keeps names", () => {
+  assert.equal(summaryOf("# Done\n\n- **Call** `thread_list` and _then_ __stop__"), "Call thread_list and then stop");
+  assert.equal(summaryOf("## Only a heading"), "Only a heading");
 });

@@ -2,11 +2,12 @@ import { type PluginScreenProps, useProjects as usePaseoProjects, usePaseo } fro
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
-import { ScrollView, View } from "react-native";
+import { View } from "react-native";
 import { attentionOf, groupOf, type Project, type Repo } from "../shared/model";
 import { createProject, projectAction, uploadContext } from "../shared/rpc";
-import { app, setState, useProjects, useStore, useThreads } from "./store";
-import { ago, Button, Dialog, Empty, Field, IconButton, Label, Loader, Menu, Press, ProjectMark, Themed, useCall, useUi } from "./ui";
+import { Screen } from "./screen";
+import { setState, showProject, useProjects, useStore, useThreads } from "./store";
+import { ago, Button, Dialog, Empty, Field, IconButton, Label, Loader, Menu, Page, Press, ProjectMark, useCall, useUi } from "./ui";
 import { canPickFiles, pickFiles, toBase64 } from "./web";
 
 const MAX_UPLOAD = 60 * 1024 * 1024;
@@ -79,7 +80,7 @@ function NewProject() {
 
 function NewProjectForm() {
   const call = useCall();
-  const { colors } = useUi();
+  const { colors, compact } = useUi();
   const [name, setName] = useState("");
   const [goal, setGoal] = useState("");
   const [repos, setRepos] = useState<Repo[]>([]);
@@ -95,7 +96,7 @@ function NewProjectForm() {
     if (result) {
       for (const file of uploads) await call(uploadContext, { projectId: result.projectId, name: file.name, base64: await toBase64(file) });
       setState({ creating: false });
-      app().openScreen({ screenId: "project", params: { projectId: result.projectId } });
+      showProject(result.projectId, compact);
     }
     setBusy(false);
   }
@@ -152,7 +153,7 @@ function ProjectRow({ item }: { item: Project }) {
   const attention = attentionOf(item, threads);
   const activity = threads.map((thread) => thread.activeAt).concat(item.lastPostAt ?? item.createdAt).sort().at(-1) ?? item.createdAt;
   return (
-    <Press label={`Open ${item.name}`} onPress={() => app().openScreen({ screenId: "project", params: { projectId: item.id } })}
+    <Press label={`Open ${item.name}`} onPress={() => showProject(item.id, compact)}
       style={{ flexDirection: "row", alignItems: "center", gap: 12, padding: 12, borderRadius: 10 }}>
       <ProjectMark icon={item.icon} color={item.color} size={19} />
       <View style={{ flex: 1, minWidth: 0 }}>
@@ -173,10 +174,10 @@ function ProjectRow({ item }: { item: Project }) {
 
 export function ProjectsScreen({ theme, layout }: PluginScreenProps) {
   return (
-    <Themed theme={theme} compact={layout.compact}>
+    <Screen theme={theme} layout={layout}>
       <Projects />
       <NewProject />
-    </Themed>
+    </Screen>
   );
 }
 
@@ -184,17 +185,17 @@ function Projects() {
   const projects = useProjects();
   const loaded = useStore((s) => s.data !== null);
   const error = useStore((s) => s.error);
-  const { colors, compact } = useUi();
+  const { compact } = useUi();
   const [query, setQuery] = useState("");
   const [archived, setArchived] = useState(false);
-  if (!loaded) return <View style={{ flex: 1, backgroundColor: colors.surface0 }}>{error ? <Empty icon="CircleAlert" title="Projects could not load" body={error} /> : <Loader />}</View>;
+  if (!loaded) return error ? <Empty icon="CircleAlert" title="Projects could not load" body={error} /> : <Loader />;
   const create = () => setState({ creating: true });
   const shown = projects
     .filter((item) => Boolean(item.archivedAt) === archived && item.name.toLowerCase().includes(query.trim().toLowerCase()))
     .sort((a, b) => (b.lastPostAt ?? b.createdAt).localeCompare(a.lastPostAt ?? a.createdAt));
   const archivedCount = projects.filter((item) => item.archivedAt).length;
   return (
-    <ScrollView style={{ flex: 1, backgroundColor: colors.surface0 }} contentContainerStyle={{ padding: compact ? 12 : 28, alignItems: "center" }}>
+    <Page style={{ padding: compact ? 12 : 28, alignItems: "center" }}>
       <View style={{ width: "100%", maxWidth: 760, gap: 10 }}>
         {projects.length > 0 ? (
           <View style={{ flexDirection: "row", gap: 8, alignItems: "center" }}>
@@ -214,6 +215,6 @@ function Projects() {
           </Press>
         ) : null}
       </View>
-    </ScrollView>
+    </Page>
   );
 }

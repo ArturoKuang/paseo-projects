@@ -1,7 +1,7 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { AddScreen } from "./client/add-screen";
 import { addTimeline } from "./client/cards";
-import { ProjectScreen, ThreadScreen } from "./client/project-screen";
+import { HistoryScreen, openThread, OverviewScreen, ProjectScreen, SettingsScreen, ThreadScreen } from "./client/project-screen";
 import { ProjectsScreen } from "./client/projects-screen";
 import { ProjectsItem } from "./client/sidebar";
 import { connect, setState } from "./client/store";
@@ -11,6 +11,9 @@ export default function contribute(client: PluginClientContext) {
   client.addScreen({ id: "projects", title: "Projects", Component: ProjectsScreen });
   client.addScreen({ id: "project", title: "Projects", Component: ProjectScreen });
   client.addScreen({ id: "thread", title: "Thread", Component: ThreadScreen });
+  client.addScreen({ id: "overview", title: "Overview", Component: OverviewScreen });
+  client.addScreen({ id: "history", title: "Earlier messages", Component: HistoryScreen });
+  client.addScreen({ id: "settings", title: "Project settings", Component: SettingsScreen });
   client.addScreen({ id: "add", title: "Move to project", Component: AddScreen });
   client.addSidebarHeaderItem({ id: "projects", title: "Projects", Component: ProjectsItem });
   addTimeline(client);
@@ -34,6 +37,7 @@ export default function contribute(client: PluginClientContext) {
   client.onNotificationOpen(({ event, openScreen }) => {
     const { projectId, threadId } = event.data ?? {};
     if (typeof projectId !== "string") return;
+    if (typeof threadId === "string") openThread(projectId, threadId);
     openScreen({ screenId: "project", params: { projectId, ...(typeof threadId === "string" ? { threadId } : {}) } });
   });
   return disconnect;

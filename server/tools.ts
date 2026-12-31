@@ -1,22 +1,15 @@
 import path from "node:path";
 import { type AgentToolDefinition, type AgentToolResult, defineAgentTool } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import { GROUPS, groupOf, type Thread } from "../shared/model";
+import type { Thread } from "../shared/model";
 import type { Engine, Role } from "./engine";
-import { rosterText } from "./prompts";
+import { rosterText, threadLine } from "./prompts";
 import { newId, type Store } from "./store";
 
 const MAX_THREADS_PER_DAY = 500;
 const DAY = 24 * 3600_000;
 
 export function createTools(engine: Engine, store: Store) {
-  const describe = (item: Thread) => {
-    const group = GROUPS.find((g) => g.id === groupOf(item))?.label;
-    const pr = item.pr ? ` PR #${item.pr.number} ${item.pr.state}, checks ${item.pr.checks}: ${item.pr.url}` : "";
-    const detail = item.error ?? item.summary;
-    return `- ${item.id} "${item.title}" [${group}] ${item.provider}/${item.model}.${pr}${detail ? ` Last: ${detail}` : ""}`;
-  };
-
   function memoryTools(projectId: string): AgentToolDefinition[] {
     return [
       defineAgentTool({
@@ -137,7 +130,7 @@ export function createTools(engine: Engine, store: Store) {
         input: z.object({ include_resolved: z.boolean().optional() }),
         async execute({ include_resolved }) {
           const items = store.threadsOf(projectId).filter((t) => include_resolved || !t.resolvedAt);
-          return withNotes(items.map(describe).join("\n") || "No open threads.");
+          return withNotes(items.map(threadLine).join("\n") || "No open threads.");
         },
       }),
       defineAgentTool({
@@ -147,7 +140,7 @@ export function createTools(engine: Engine, store: Store) {
         input: z.object({ thread: z.string() }),
         async execute({ thread }) {
           const item = await threadIn(thread);
-          return { text: `${describe(item)}\nFolder: ${item.cwd ?? "none"}\n\nTask:\n${item.task}\n\nLast message:\n${item.lastReply || "(none yet)"}` };
+          return { text: `${threadLine(item)}\nFolder: ${item.cwd ?? "none"}\n\nTask:\n${item.task}\n\nLast message:\n${item.lastReply || "(none yet)"}` };
         },
       }),
       defineAgentTool({
@@ -166,7 +159,7 @@ export function createTools(engine: Engine, store: Store) {
           if (action === "stop") await engine.stopThread(thread);
           if (action === "resolve") store.patchThread(thread, { resolvedAt: new Date().toISOString() });
           if (action === "reopen") store.patchThread(thread, { resolvedAt: null });
-          return { text: describe(store.thread(thread)) };
+          return { text: threadLine(store.thread(thread)) };
         },
       }),
       defineAgentTool({
@@ -210,6 +203,21 @@ export function createTools(engine: Engine, store: Store) {
             id: newId("card"), projectId, createdAt: new Date().toISOString(), kind: "setup", summary: summary ?? "", items, applied: null,
           });
           return { text: "The recommendations are shown to the user." };
+        },
+      }),
+      defineAgentTool({
+        name: "conversation_search",
+        title: "Search the conversation",
+        description:
+          "Look up earlier messages of this conversation that you no longer see: what the user said, what you answered, and what threads reported.",
+        input: z.object({
+          query: z.string().optional().describe("Words to look for. Use the few words the message most likely holds"),
+          message: z.string().optional().describe("ID of a message from the results, to read it in full with the ones around it"),
+        }),
+        async execute({ query, message }) {
+          if (message) return { text: await engine.readMessage(projectId, message) };
+          if (!query?.trim()) throw new Error("Pass a query, or the ID of a message.");
+          return { text: await engine.searchConversation(projectId, query) };
         },
       }),
       defineAgentTool({
@@ -287,7 +295,7 @@ export function createTools(engine: Engine, store: Store) {
           const target = await engine.readProject(projectId, project);
           if ("asked" in target) return { text: target.asked };
           const memory = await engine.files.readMemory(target.id, "MEMORY.md").catch(() => "");
-          const threads = store.threadsOf(target.id).map(describe).join("\n");
+          const threads = store.threadsOf(target.id).map(threadLine).join("\n");
           return { text: `# ${target.name}\nGoal: ${target.goal}\n\nInstructions:\n${target.instructions}\n\nMemory:\n${memory}\n\nThreads:\n${threads}` };
         },
       }),
@@ -299,7 +307,7 @@ export function createTools(engine: Engine, store: Store) {
     const key = `${role.role}:${role.projectId}`;
     const existing = cache.get(key);
     if (existing) return existing;
-    const tools = role.role === "coordinator" ? coordinatorTools(role.projectId) : threadTools(role.projectId);
+    const tools = role.role === "coordinator" ? coordinatorTools(role.projectId) : role.role === "notes" ? memoryTools(role.projectId) : threadTools(role.projectId);
     cache.set(key, tools);
     return tools;
   };

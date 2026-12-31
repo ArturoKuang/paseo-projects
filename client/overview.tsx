@@ -2,15 +2,15 @@ import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { AgentChat, Icon, Markdown, ProviderIcon } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
-import { ScrollView, View } from "react-native";
+import { View } from "react-native";
 import { type ContextFile, GROUPS, groupOf, type Project, type Schedule, type Thread } from "../shared/model";
 import {
   addContextPath, listContext, readContext, removeContext, renameThread, rerouteThread, saveSchedule, scheduleAction, threadAction, uploadContext,
 } from "../shared/rpc";
 import { agentItems, useRoster } from "./agent-picker";
 import { describeCron } from "./cron-text";
-import { app, setView, showThread, type Tab, useStore, useThread, useThreads, useView } from "./store";
-import { ago, Button, Dialog, Empty, Field, IconButton, Label, Loader, Menu, type MenuItem, Press, StatusMark, statusText, useCall, useUi, when } from "./ui";
+import { app, errorText, setView, showThread, type Tab, useStore, useThread, useThreads, useView } from "./store";
+import { ago, Button, Dialog, Empty, Field, IconButton, Label, Loader, Menu, type MenuItem, Page, Press, StatusMark, statusText, useCall, useUi, when } from "./ui";
 import { canPickFiles, openExternal, pickFiles, toBase64 } from "./web";
 
 type Navigation = PluginScreenProps["navigation"];
@@ -140,7 +140,7 @@ function Threads({ project, navigation }: { project: Project; navigation: Naviga
   const [showResolved, setShowResolved] = useState(false);
   if (threads.length === 0) return <Empty icon="ListTree" title="No threads yet" body="Describe some work in the conversation. Each task runs in its own thread and shows up here." />;
   return (
-    <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingHorizontal: 6, paddingBottom: 24 }}>
+    <Page style={{ paddingHorizontal: 6, paddingBottom: 24 }}>
       {GROUPS.map((group) => {
         const items = threads.filter((item) => groupOf(item) === group.id);
         if (items.length === 0) return null;
@@ -157,7 +157,7 @@ function Threads({ project, navigation }: { project: Project; navigation: Naviga
           </View>
         );
       })}
-    </ScrollView>
+    </Page>
   );
 }
 
@@ -166,16 +166,20 @@ function ResolvedChevron({ open }: { open: boolean }) {
   return <Icon name={open ? "ChevronDown" : "ChevronRight"} size={13} color={colors.foregroundMuted} />;
 }
 
-export function ThreadView({ threadId, navigation, onBack }: { threadId: string; navigation: Navigation; onBack(): void }) {
+/** `onBack` is missing where Paseo's own header goes back. */
+export function ThreadView({ threadId, navigation, onBack }: { threadId: string; navigation: Navigation; onBack?(): void }) {
   const item = useThread(threadId);
-  const paused = useStore((s) => s.data?.projects.find((p) => p.id === item?.projectId)?.paused ?? false);
+  const locked = useStore((s) => {
+    const project = s.data?.projects.find((p) => p.id === item?.projectId);
+    return Boolean(project?.paused || project?.archivedAt);
+  });
   const { colors } = useUi();
-  if (!item) return <Empty icon="CircleSlash" title="This thread is gone" body="It was deleted."><Button title="Back" onPress={onBack} /></Empty>;
+  if (!item) return <Empty icon="CircleSlash" title="This thread is gone" body="It was deleted.">{onBack ? <Button title="Back" onPress={onBack} /> : null}</Empty>;
   const place = item.worktree ? "Own worktree" : item.repoPath ? item.repoPath : "Own folder";
   return (
     <View style={{ flex: 1 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingHorizontal: 8, height: 44 }}>
-        <IconButton name="ArrowLeft" label="Back to threads" onPress={onBack} />
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingLeft: onBack ? 8 : 16, paddingRight: 8, height: 44 }}>
+        {onBack ? <IconButton name="ArrowLeft" label="Back" onPress={onBack} /> : null}
         <StatusMark thread={item} />
         <Label bold lines={1} style={{ flex: 1 }}>{item.title}</Label>
         <ThreadMenu item={item} navigation={navigation} />
@@ -193,7 +197,7 @@ export function ThreadView({ threadId, navigation, onBack }: { threadId: string;
         ) : null}
       </View>
       {item.agentId ? (
-        <View style={{ flex: 1, minHeight: 0 }}><AgentChat agentId={item.agentId} composer={paused ? false : { controls: "all", placeholder: "Message this thread" }} /></View>
+        <View style={{ flex: 1, minHeight: 0 }}><AgentChat agentId={item.agentId} composer={locked ? false : { controls: "all", placeholder: "Message this thread" }} /></View>
       ) : item.status === "failed" ? <Empty icon="CircleAlert" title="The thread could not start" body={item.error ?? "Try again."} /> : <Loader label="Setting up the thread" />}
     </View>
   );
@@ -251,7 +255,7 @@ function Context({ project }: { project: Project }) {
     );
   };
   return (
-    <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingHorizontal: 6, paddingBottom: 24 }}>
+    <Page style={{ paddingHorizontal: 6, paddingBottom: 24 }}>
       <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8, padding: 10 }}>
         {canPickFiles ? <Button icon="Paperclip" title="Add files" onPress={() => void upload()} /> : null}
         <Button icon="FolderOpen" title="Add from this host" onPress={() => setPath("")} />
@@ -276,10 +280,10 @@ function Context({ project }: { project: Project }) {
       ) : null}
       {section("Added by you", "you")}
       {section("From threads", "thread")}
-      {files.isError ? <Empty icon="CircleAlert" title="Files could not load" body={files.error.message} /> : null}
+      {files.isError ? <Empty icon="CircleAlert" title="Files could not load" body={errorText(files.error)} /> : null}
       {files.isSuccess && list.length === 0 ? <Empty icon="Files" title="No files yet" body="Add specs, notes or data that every thread should have. Documents that threads share show up here too." /> : null}
       <FilePreview project={project} file={open} onClose={() => setOpen(null)} />
-    </ScrollView>
+    </Page>
   );
 }
 
@@ -293,7 +297,7 @@ function FilePreview({ project, file, onClose }: { project: Project; file: Conte
   return (
     <Dialog title={file?.name ?? "File"} open={file !== null} onClose={() => onClose()}>
       
-        {text.isError ? <Label tone="danger">{text.error.message}</Label>
+        {text.isError ? <Label tone="danger">{errorText(text.error)}</Label>
           : text.isPending ? <Loader />
           : content == null ? <Label tone="muted">This file has no text preview.</Label>
           : file?.name.endsWith(".md") ? <Markdown>{content}</Markdown>
@@ -313,7 +317,7 @@ function Schedules({ project }: { project: Project }) {
   const call = useCall();
   const [editing, setEditing] = useState<Schedule | "new" | null>(null);
   return (
-    <ScrollView style={{ flex: 1 }} contentContainerStyle={{ paddingHorizontal: 6, paddingBottom: 24 }}>
+    <Page style={{ paddingHorizontal: 6, paddingBottom: 24 }}>
       <View style={{ flexDirection: "row", padding: 10 }}><Button icon="Plus" title="New task" onPress={() => setEditing("new")} /></View>
       {items.map((item) => (
         <View key={item.id} style={{ flexDirection: "row", alignItems: "center" }}>
@@ -334,7 +338,7 @@ function Schedules({ project }: { project: Project }) {
       <Dialog title={editing === "new" ? "New scheduled task" : "Scheduled task"} open={editing !== null} onClose={() => setEditing(null)}>
         {editing ? <ScheduleForm project={project} item={editing === "new" ? null : editing} onDone={() => setEditing(null)} /> : null}
       </Dialog>
-    </ScrollView>
+    </Page>
   );
 }
 

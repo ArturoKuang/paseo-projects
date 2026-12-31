@@ -53,6 +53,13 @@ export const project = z.object({
   lastPostAt: z.string().nullable().default(null),
   lastSeenAt: z.string().nullable().default(null),
   coordinatorResumeAt: z.string().nullable().default(null),
+  /** How much of its context the conversation's current agent has used, after its last turn. */
+  coordinatorContext: z
+    .object({ used: z.number(), max: z.number().nullable(), start: z.number(), turns: z.number(), at: z.string() })
+    .nullable()
+    .default(null),
+  /** Parts of the conversation still to be checked for decisions that memory lacks. */
+  notesDue: z.array(z.string()).default([]),
 });
 export type Project = z.infer<typeof project>;
 
@@ -168,6 +175,27 @@ export const card = z.discriminatedUnion("kind", [
   }),
 ]);
 export type Card = z.infer<typeof card>;
+
+/** Something the user saw in an earlier part of a project's conversation. */
+export const historyEntry = z.object({
+  id: z.string(),
+  at: z.string(),
+  /** `user` is also what this plugin sent, such as a thread's report. */
+  kind: z.enum(["user", "reply", "thread", "card"]),
+  /** The message, or the ID of the thread or card. */
+  text: z.string(),
+});
+export type HistoryEntry = z.infer<typeof historyEntry>;
+
+/** The first row of a conversation that goes on from an earlier part. Older entries load on demand. */
+export const historyRow = z.object({
+  projectId: z.string(),
+  /** The last part that belongs above this row. */
+  upTo: z.string(),
+  entries: z.array(historyEntry),
+  more: z.boolean(),
+});
+export type HistoryRow = z.infer<typeof historyRow>;
 
 export const contextFile = z.object({
   path: z.string(),

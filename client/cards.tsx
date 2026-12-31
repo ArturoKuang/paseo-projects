@@ -1,14 +1,16 @@
 import type { PluginClientContext, PluginTimelineItemProps } from "@getpaseo/plugin/client";
-import { Icon, ProviderIcon } from "@getpaseo/plugin/client/ui";
-import { useState } from "react";
-import { View } from "react-native";
+import { FlatList, Icon, Markdown, ProviderIcon } from "@getpaseo/plugin/client/ui";
+import { useInfiniteQuery } from "@tanstack/react-query";
+import { useRef, useState } from "react";
+import { Text, View } from "react-native";
 import { z } from "zod";
-import { EVENT, type Part, readEvents } from "../shared/events";
-import type { Card } from "../shared/model";
-import { answerApproval, applySetup, startSuggestions } from "../shared/rpc";
+import { EVENT, type Part, readEvents, READY, READY_TEXT } from "../shared/events";
+import { type Card, type HistoryEntry, historyRow, type HistoryRow } from "../shared/model";
+import { answerApproval, applySetup, readHistory, startSuggestions } from "../shared/rpc";
 import { describeCron } from "./cron-text";
-import { showThread, useCard, useThread } from "./store";
-import { Button, Label, Press, StatusMark, statusText, Themed, useCall, useUi } from "./ui";
+import { app, errorText, showThread, useCard, useThread } from "./store";
+import { canHoldPlace, holdPlace } from "./web";
+import { Button, Empty, Label, Loader, Press, StatusMark, statusText, Themed, useCall, useUi } from "./ui";
 
 /** Tools whose result the user sees as a card or a thread, so the call itself is noise. */
 const QUIET_TOOLS = new Set([
@@ -156,12 +158,14 @@ function ProjectCard({ cardId }: { cardId: string }) {
 }
 
 function EventRow({ part }: { part: Part }) {
-  const { colors, compact } = useUi();
+  const { colors, compact, theme, base } = useUi();
+  const size = theme.fontSize?.content ?? base;
   const item = useThread(part.kind === "report" ? part.thread : null);
   if (part.kind === "text") {
     return (
-      <View style={{ alignSelf: "flex-end", maxWidth: "85%", backgroundColor: colors.surface2, borderRadius: 14, paddingHorizontal: 14, paddingVertical: 9, marginVertical: 6 }}>
-        <Label>{part.text}</Label>
+      // The same look as a message that Paseo draws itself.
+      <View style={{ alignSelf: "flex-end", maxWidth: "100%", backgroundColor: colors.surface2, borderRadius: 16, borderTopRightRadius: 2, padding: 16, marginVertical: 16 }}>
+        <Text selectable style={{ color: colors.foreground, fontSize: size, lineHeight: Math.round(size * 1.4) }}>{part.text}</Text>
       </View>
     );
   }
@@ -175,6 +179,7 @@ function EventRow({ part }: { part: Part }) {
       </Frame>
     );
   }
+  if (part.kind === "note") return <Label tone="muted" size="small" style={{ marginVertical: 4 }}>{part.text}</Label>;
   const failed = part.kind === "report" && part.status === "failed";
   const title = part.kind === "pull" ? part.summary : `${item?.title ?? part.title} ${failed ? "failed" : "finished"}`;
   const row = (
@@ -185,6 +190,69 @@ function EventRow({ part }: { part: Part }) {
   );
   const style = { flexDirection: "row", alignItems: "center", gap: 7, paddingVertical: 4, paddingHorizontal: 6, marginLeft: -6, borderRadius: 6, alignSelf: "flex-start", maxWidth: "100%" } as const;
   return item ? <Press label={`Open ${title}`} style={style} onPress={() => showThread(item, compact)}>{row}</Press> : <View style={style}>{row}</View>;
+}
+
+function EarlierEntry({ entry }: { entry: HistoryEntry }) {
+  if (entry.kind === "thread") return <ThreadCard threadId={entry.text} />;
+  if (entry.kind === "card") return <ProjectCard cardId={entry.text} />;
+  if (entry.kind === "reply") return <View style={{ paddingVertical: 10 }}><Markdown>{entry.text}</Markdown></View>;
+  return <>{readEvents(entry.text).map((part, index) => <EventRow key={index} part={part} />)}</>;
+}
+
+interface Older { entries: HistoryEntry[]; more: boolean }
+/** What the user loaded above each history row. The chat drops the row while it is out of view. */
+const loaded = new Map<string, Older>();
+
+/** The conversation as it was before its current agent took over, drawn like the chat around it. */
+function Earlier({ data }: { data: HistoryRow }) {
+  const call = useCall();
+  const [older, setOlder] = useState<Older>(() => loaded.get(data.upTo) ?? { entries: [], more: data.more });
+  const [busy, setBusy] = useState(false);
+  const view = useRef<View>(null);
+  const entries = [...older.entries, ...data.entries];
+  async function load() {
+    if (!canHoldPlace) return app().openScreen({ screenId: "history", params: { projectId: data.projectId, upTo: data.upTo, before: entries[0]?.id ?? "" } });
+    setBusy(true);
+    const page = await call(readHistory, { projectId: data.projectId, upTo: data.upTo, before: entries[0]?.id ?? "" });
+    holdPlace(view.current);
+    if (page) {
+      const next = { entries: [...page.entries, ...older.entries], more: page.more };
+      loaded.set(data.upTo, next);
+      setOlder(next);
+    }
+    setBusy(false);
+  }
+  return (
+    <View ref={view}>
+      {older.more ? <View style={{ alignItems: "center", paddingVertical: 10 }}><Button title="Show earlier messages" busy={busy} onPress={() => void load()} /></View> : null}
+      {entries.map((entry) => <EarlierEntry key={entry.id} entry={entry} />)}
+    </View>
+  );
+}
+
+/** The messages before the entry `before`, as a list that starts at the newest of them and loads more on the way up. */
+export function EarlierList({ projectId, upTo, before }: { projectId: string; upTo: string; before: string }) {
+  const pages = useInfiniteQuery({
+    queryKey: ["projects-history", projectId, upTo, before],
+    queryFn: ({ pageParam }) => app().rpc(readHistory, { projectId, upTo, before: pageParam }),
+    initialPageParam: before,
+    getNextPageParam: (page) => (page.more ? page.entries[0]?.id : undefined),
+  });
+  if (pages.isPending) return <Loader />;
+  if (pages.isError) return <Empty icon="CircleAlert" title="The earlier messages could not load" body={errorText(pages.error)}><Button title="Try again" onPress={() => void pages.refetch()} /></Empty>;
+  const newestFirst = pages.data.pages.flatMap((page) => [...page.entries].reverse());
+  return (
+    <FlatList
+      inverted
+      style={{ flex: 1 }}
+      contentContainerStyle={{ padding: 16 }}
+      data={newestFirst}
+      keyExtractor={(entry) => entry.id}
+      renderItem={({ item }) => <EarlierEntry entry={item} />}
+      onEndReached={() => void (pages.hasNextPage && !pages.isFetchingNextPage && pages.fetchNextPage())}
+      ListFooterComponent={pages.isFetchingNextPage ? <Loader /> : null}
+    />
+  );
 }
 
 const eventSchema = z.object({ text: z.string() });
@@ -201,6 +269,16 @@ export function addTimeline(client: PluginClientContext) {
   client.addTimelineRenderer({
     kind: "project-event", version: 1, schema: eventSchema,
     Component: frame(({ data }) => <>{readEvents(data.text).map((part, index) => <EventRow key={index} part={part} />)}</>),
+  });
+  client.addTimelineRenderer({ kind: "project-history", version: 1, schema: historyRow, Component: frame(({ data }) => <Earlier data={data} />) });
+  client.addTimelineTransformer({
+    id: "project-ready",
+    query: { itemType: "assistant_message" },
+    transform({ item, phase }) {
+      const text = item.text.trim();
+      const starts = phase === "streaming" && text.length > 8 && READY_TEXT.startsWith(text);
+      return starts || READY.test(text) ? { items: [] } : undefined;
+    },
   });
   client.addTimelineTransformer({
     id: "project-tools",

@@ -1,5 +1,7 @@
-import type { PluginClientContext } from "@getpaseo/plugin/client";
+import type { PluginRpcContract } from "@getpaseo/plugin";
+import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { useSyncExternalStore } from "react";
+import type { input as ZodInput, ZodType } from "zod";
 import type { Project, Snapshot, Thread } from "../shared/model";
 import { watch } from "../shared/rpc";
 
@@ -9,6 +11,8 @@ interface View {
   tab: Tab;
   pane: boolean;
   settings: boolean;
+  /** Phones show the open thread in place of the conversation, after a notification about it. */
+  threadOnly: boolean;
 }
 interface State {
   data: Snapshot | null;
@@ -18,7 +22,7 @@ interface State {
   creating: boolean;
 }
 
-const FIRST_VIEW: View = { openThread: null, tab: "threads", pane: true, settings: false };
+const FIRST_VIEW: View = { openThread: null, tab: "threads", pane: true, settings: false, threadOnly: false };
 let state: State = { data: null, error: null, views: {}, paneWidth: 400, creating: false };
 let host: PluginClientContext | null = null;
 const listeners = new Set<() => void>();
@@ -44,12 +48,26 @@ export function app(): PluginClientContext {
   return host;
 }
 
+/**
+ * Tells the host something whose outcome does not matter. When the plugin stops or reloads, its open
+ * screens close after it, and an error in one of them then would take the whole app down.
+ */
+export function inform<Input extends ZodType, Output extends ZodType>(contract: PluginRpcContract<Input, Output>, input: ZodInput<Input>) {
+  if (host) void host.rpc(contract, input as never).catch(() => {});
+}
+
+/** An error in words for the user, without the request details that Paseo adds around it. */
+export function errorText(error: unknown): string {
+  const text = error instanceof Error ? error.message : String(error ?? "");
+  return text.replace(/^Request failed:\s*/, "").replace(/\s+requestType=\S+(\s+code=\S+)?$/, "") || "Something went wrong.";
+}
+
 export function connect(client: PluginClientContext) {
   host = client;
   const stop = client.subscribe(watch, {}, (data) => setState({ data, error: null }), {
-    onClosed: ({ error }) => setState({ error: error?.message ?? null }),
+    onClosed: ({ error }) => setState({ error: error ? errorText(error) : null }),
   });
-  stop.ready.catch((error: Error) => setState({ error: error.message }));
+  stop.ready.catch((error: Error) => setState({ error: errorText(error) }));
   return () => {
     stop();
     host = null;
@@ -70,9 +88,41 @@ export function setView(projectId: string, patch: Partial<View>) {
   setState({ views: { ...state.views, [projectId]: { ...(state.views[projectId] ?? FIRST_VIEW), ...patch } } });
 }
 
-/** Shows a thread in its project's Overview pane, from anywhere in the app. */
+/** This plugin's open screen, null while one of Paseo's own is open, or undefined when unknown. */
+let current: PluginSidebarItemProps["currentScreen"] | undefined;
+const onScreenChange = new Set<() => void>();
+export function setCurrentScreen(screen: typeof current) {
+  current = screen;
+  for (const listener of onScreenChange) listener();
+}
+export function watchScreen(listener: () => void) {
+  onScreenChange.add(listener);
+  return () => void onScreenChange.delete(listener);
+}
+export const isCovered = () => current === null;
+
+function openProjectScreen(projectId: string, compact: boolean) {
+  // Opening a screen always adds one to the history, even the same one. Phones need that to close the sidebar.
+  if (!compact && current?.screenId === "project" && current.params.projectId === projectId) return;
+  app().openScreen({ screenId: "project", params: { projectId } });
+}
+
+/** Opens a project on its conversation, from anywhere in the app. */
+export function showProject(projectId: string, compact: boolean) {
+  setView(projectId, { settings: false, threadOnly: false });
+  openProjectScreen(projectId, compact);
+}
+
+/** Opens a project's settings: a screen of their own on phones, so Back returns to the conversation. */
+export function showSettings(projectId: string, compact: boolean) {
+  if (compact) return app().openScreen({ screenId: "settings", params: { projectId } });
+  setView(projectId, { settings: true });
+  openProjectScreen(projectId, compact);
+}
+
+/** Shows a thread in its project's Overview pane, or on a screen of its own on phones. */
 export function showThread(item: Pick<Thread, "id" | "projectId">, compact: boolean) {
-  setView(item.projectId, { openThread: item.id, pane: true, settings: false });
-  if (!compact) app().openScreen({ screenId: "project", params: { projectId: item.projectId } });
+  setView(item.projectId, { openThread: item.id, pane: true, settings: false, threadOnly: false });
+  if (!compact) openProjectScreen(item.projectId, compact);
   else app().openScreen({ screenId: "thread", params: { projectId: item.projectId, threadId: item.id } });
 }

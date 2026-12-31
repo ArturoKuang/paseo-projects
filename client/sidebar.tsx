@@ -1,10 +1,10 @@
 import type { PluginPopoverProps, PluginSidebarItemProps } from "@getpaseo/plugin/client";
 import { Icon, SidebarRow, useToast } from "@getpaseo/plugin/client/ui";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Pressable, View } from "react-native";
 import { attentionOf, type Project } from "../shared/model";
 import { projectAction, updateProject } from "../shared/rpc";
-import { setView, useProject, useProjects, useThreads } from "./store";
+import { setCurrentScreen, showProject, showSettings, useProject, useProjects, useThreads } from "./store";
 import { Label, Press, ProjectMark, Themed, useCall, useUi } from "./ui";
 
 const NOTIFY_LABELS = { default: "When it needs you", every_turn: "Every finished turn", off: "Off" } as const;
@@ -20,10 +20,10 @@ function MenuRow({ icon, label, onPress, danger, checked }: { icon: string; labe
   );
 }
 
-function ProjectMenu({ projectId, close, openScreen }: { projectId: string } & Pick<PluginPopoverProps, "close" | "openScreen">) {
+function ProjectMenu({ projectId, close }: { projectId: string } & Pick<PluginPopoverProps, "close">) {
   const item = useProject(projectId);
   const call = useCall();
-  const { colors } = useUi();
+  const { colors, compact } = useUi();
   const [confirming, setConfirming] = useState(false);
   if (!item) return null;
   const run = (work: () => void) => () => {
@@ -32,10 +32,7 @@ function ProjectMenu({ projectId, close, openScreen }: { projectId: string } & P
   };
   return (
     <View style={{ padding: 6 }}>
-      <MenuRow icon="Settings" label="Settings" onPress={run(() => {
-        setView(projectId, { settings: true });
-        openScreen({ screenId: "project", params: { projectId } });
-      })} />
+      <MenuRow icon="Settings" label="Settings" onPress={run(() => showSettings(projectId, compact))} />
       <MenuRow icon={item.paused ? "Play" : "Pause"} label={item.paused ? "Resume" : "Pause"} onPress={run(() => void call(projectAction, { projectId, action: item.paused ? "resume" : "pause" }))} />
       <MenuRow icon="Archive" label="Archive" onPress={run(() => void call(projectAction, { projectId, action: "archive" }, "Project archived"))} />
       {confirming ? (
@@ -59,8 +56,8 @@ const menus = new Map<string, (props: PluginPopoverProps) => React.JSX.Element>(
 function menuFor(projectId: string) {
   let Content = menus.get(projectId);
   if (!Content) {
-    Content = ({ theme, layout, close, openScreen }) => (
-      <Themed theme={theme} compact={layout.compact}><ProjectMenu projectId={projectId} close={close} openScreen={openScreen} /></Themed>
+    Content = ({ theme, layout, close }) => (
+      <Themed theme={theme} compact={layout.compact}><ProjectMenu projectId={projectId} close={close} /></Themed>
     );
     menus.set(projectId, Content);
   }
@@ -68,7 +65,7 @@ function menuFor(projectId: string) {
 }
 
 function Row({ item, props }: { item: Project; props: PluginSidebarItemProps }) {
-  const { theme, currentScreen, openScreen, openPopover } = props;
+  const { theme, currentScreen, openPopover } = props;
   const threads = useThreads();
   const attention = attentionOf(item, threads);
   const active = currentScreen?.params.projectId === item.id;
@@ -78,7 +75,7 @@ function Row({ item, props }: { item: Project; props: PluginSidebarItemProps }) 
       label={item.name}
       icon={({ size }) => <ProjectMark icon={item.icon} color={item.color} size={size} />}
       active={active}
-      onPress={() => openScreen({ screenId: "project", params: { projectId: item.id } })}
+      onPress={() => showProject(item.id, props.layout.compact)}
       trailing={
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
           {item.paused ? <Icon name="Pause" size={12} color={theme.colors.foregroundMuted} /> : null}
@@ -101,6 +98,10 @@ export function ProjectsItem(props: PluginSidebarItemProps) {
   const projects = useProjects();
   // The toast hook keeps the host's toast layer mounted for the menus these rows open.
   useToast();
+  useEffect(() => {
+    setCurrentScreen(props.currentScreen);
+    return () => setCurrentScreen(undefined);
+  }, [props.currentScreen]);
   return (
     <>
       <SidebarRow icon="Layers" active={props.currentScreen?.screenId === "projects"} onPress={() => props.openScreen({ screenId: "projects" })} />

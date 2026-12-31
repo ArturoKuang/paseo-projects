@@ -27,11 +27,14 @@ export default async function contribute(server: PluginServerContext) {
   server.addHook("agent.open.before", async ({ request }) => {
     const role = roleOf(request.metadata);
     if (!role || request.purpose === "history") return;
-    const brief = await engine.briefFor(role);
+    const brief = await engine.briefFor(role, request.agentId);
     const tools = toolsFor(role);
     toolNames.set(request.agentId, new Set(tools.map((tool) => tool.name)));
     const { capabilities } = request;
-    if (!capabilities.appendSystemPrompt && request.reason === "create") engine.inlineBrief.set(request.agentId, brief);
+    if (!capabilities.appendSystemPrompt) {
+      engine.ignoresBrief.add(request.agentId);
+      if (request.reason === "create") engine.inlineBrief.set(request.agentId, brief);
+    }
     return {
       ...request,
       ...(capabilities.appendSystemPrompt
@@ -44,8 +47,10 @@ export default async function contribute(server: PluginServerContext) {
   server.addHook("agent.permission.before", async ({ agent, request }) => {
     const names = toolNames.get(agent.id);
     // The project's own tools ask the user themselves where it matters.
-    const called = /^(?:mcp__)?paseo(?:__|[./:])(\w+)$/.exec(request.name)?.[1];
+    const called = request.mcp ? request.mcp.server === "paseo" && request.mcp.tool : /^(?:mcp__)?paseo(?:__|[./:_-])(\w+)$/.exec(request.name)?.[1];
     if (called && names?.has(called)) return { type: "allow" };
+    // The helper that completes the memory works unseen, so nobody could answer it.
+    if (roleOf(agent.metadata)?.role === "notes") return { type: "deny", message: "Only the memory tools are available to you." };
     const item = threadOf(agent.id);
     const project = item ? store.project(item.projectId) : projectOf(agent.id);
     if (!project) return;
@@ -66,26 +71,42 @@ export default async function contribute(server: PluginServerContext) {
     const time = new Date().toISOString();
     if (item) store.patchThread(item.id, { status: "working", error: null, resolvedAt: null, resumeAt: null, activeAt: time });
     const project = projectOf(agent.id);
-    if (project) store.patchProject(project.id, { coordinatorBusy: true, coordinatorResumeAt: null });
+    if (!project) return;
+    engine.turnStarted(agent.id);
+    store.patchProject(project.id, { coordinatorBusy: true, coordinatorResumeAt: null });
   });
   server.addHook("agent.turn.after", async ({ agent, turnId, outcome }) => {
     const item = threadOf(agent.id);
     if (item) await engine.threadTurnEnded(item, turnId, outcome);
     const project = projectOf(agent.id);
     if (project) await engine.coordinatorTurnEnded(project, turnId, outcome);
+    const role = roleOf(agent.metadata);
+    if (role?.role === "notes") await engine.notesTurnEnded(role.projectId, agent.id, outcome);
   });
   server.addHook("agent.archive.after", async ({ agent }) => {
     const item = threadOf(agent.id);
     if (item) store.patchThread(item.id, { status: "idle", resolvedAt: item.resolvedAt ?? new Date().toISOString() });
     // `/clear` in the message box archives the conversation. The next message starts a new one.
     const project = projectOf(agent.id);
-    if (project) store.patchProject(project.id, { coordinatorAgentId: null, coordinatorBusy: false });
+    if (!project) return;
+    engine.leaveCoordinator(project.id);
+    await engine.keepConversation(project.id, agent.id, true);
   });
-  // Messages from the user's own message boxes stop here too, so a paused project stays paused.
+  // Messages from the user's own message boxes stop here too, so a paused or archived project stays still.
   server.addHook("agent.message.before", async ({ request }) => {
     const item = threadOf(request.agent.id);
     const project = item ? store.project(item.projectId) : projectOf(request.agent.id);
+    if (project?.archivedAt) return { type: "deny", message: `${project.name} is archived. Unarchive it to send messages.` };
     if (project?.paused) return { type: "deny", message: `${project.name} is paused. Resume it to send messages.` };
+    // An app that has not heard of the move yet still shows the earlier agent, which would answer out of the project's sight.
+    if (engine.leaving.has(request.agent.id)) return { type: "deny", message: "This conversation is moving to a fresh session. Send your message again." };
+    const movedTo = store.state.former[request.agent.id];
+    if (movedTo) {
+      if (engine.outgoing.has(request.text) || request.source === "agent" || !request.text.trim()) return { type: "deny", message: "This conversation moved to a fresh session. Open the project to go on." };
+      engine.tell(movedTo, request.text);
+      return { type: "deny", message: "This conversation moved to a fresh session. Your message was passed on to it, without attachments." };
+    }
+    if (project && !item) engine.messageArrived(request.agent.id);
   });
 
   server.handle(rpc.watch, (_input, { push }) => {
@@ -99,15 +120,10 @@ export default async function contribute(server: PluginServerContext) {
     if (patch.allowMessages === false) store.patchProject(projectId, { trustedPeers: [] });
     return ok;
   });
-  server.handle(rpc.openProject, async ({ projectId }) => ({ agentId: await engine.ensureCoordinator(projectId) }));
+  server.handle(rpc.openProject, async ({ projectId }) => ({ agentId: await engine.openConversation(projectId) }));
   server.handle(rpc.projectAction, async ({ projectId, action }) => {
-    const project = store.project(projectId);
-    if (action === "seen") {
-      engine.watching.set(projectId, Date.now());
-      if (!project.lastSeenAt || (project.lastPostAt && project.lastPostAt > project.lastSeenAt)) {
-        store.patchProject(projectId, { lastSeenAt: new Date().toISOString() });
-      }
-    } else if (action === "pause") await engine.pauseProject(projectId);
+    store.project(projectId);
+    if (action === "pause") await engine.pauseProject(projectId);
     else if (action === "resume") {
       store.patchProject(projectId, { paused: false });
       void engine.flush(projectId);
@@ -122,6 +138,23 @@ export default async function contribute(server: PluginServerContext) {
     }
     return ok;
   });
+  server.handle(rpc.markSeen, ({ projectId, threadId, viewer, left }) => {
+    const project = store.project(projectId);
+    if (left) {
+      engine.watching.delete(viewer);
+      return ok;
+    }
+    // Apps that closed without a word would pile up here.
+    for (const [key, seen] of engine.watching) if (Date.now() - seen.at > 3600_000) engine.watching.delete(key);
+    engine.watching.set(viewer, { id: threadId ?? projectId, at: Date.now() });
+    if (!threadId && (!project.lastSeenAt || (project.lastPostAt && project.lastPostAt > project.lastSeenAt))) {
+      store.patchProject(projectId, { lastSeenAt: new Date().toISOString() });
+    }
+    return ok;
+  });
+  server.handle(rpc.saveDraft, ({ projectId, agentId, text }) => (engine.saveDraft(store.project(projectId).id, agentId, text), ok));
+  server.handle(rpc.takeDraft, ({ projectId, agentId }) => ({ text: engine.takeDraft(projectId, agentId) }));
+  server.handle(rpc.readHistory, ({ projectId, upTo, before }) => engine.readHistory(store.project(projectId).id, upTo, before));
   server.handle(rpc.sendToProject, ({ projectId, text }) => {
     store.project(projectId);
     engine.tell(projectId, text);
@@ -176,7 +209,7 @@ export default async function contribute(server: PluginServerContext) {
   server.handle(rpc.removeContext, async ({ projectId, path }) => (await files.removeContext(store.project(projectId).id, path), ok));
   server.handle(rpc.readContext, ({ projectId, path }) => files.readContext(store.project(projectId).id, path));
   server.handle(rpc.listMemory, async ({ projectId }) => ({ files: await files.listMemory(projectId) }));
-  server.handle(rpc.saveMemory, async ({ projectId, name, text }) => (await files.saveMemory(store.project(projectId).id, name, text), ok));
+  server.handle(rpc.saveMemory, async ({ projectId, name, text, base }) => (await files.saveMemory(store.project(projectId).id, name, text, base), ok));
   server.handle(rpc.deleteMemory, async ({ projectId, name }) => (await files.forget(store.project(projectId).id, name), ok));
   server.handle(rpc.getRoster, async ({ projectId }) => ({
     agents: await engine.roster.list(projectId ? store.project(projectId) : null),

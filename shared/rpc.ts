@@ -1,6 +1,6 @@
 import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
-import { agentPick, contextFile, project, repo, rosterEntry, snapshot } from "./model";
+import { agentPick, contextFile, historyEntry, project, repo, rosterEntry, snapshot } from "./model";
 
 const ok = z.object({ ok: z.literal(true) });
 const pid = { projectId: z.string() };
@@ -52,9 +52,39 @@ export const projectAction = defineRpc({
   name: "projects.action",
   input: z.object({
     ...pid,
-    action: z.enum(["pause", "resume", "archive", "unarchive", "delete", "restart", "new_conversation", "seen"]),
+    action: z.enum(["pause", "resume", "archive", "unarchive", "delete", "restart", "new_conversation"]),
   }),
   output: ok,
+});
+
+/**
+ * What the user looks at in one app: a project's conversation, or a thread on a screen of its own.
+ * `left` says that they stopped looking.
+ */
+export const markSeen = defineRpc({
+  name: "projects.seen",
+  input: z.object({ ...pid, threadId: z.string().optional(), viewer: z.string(), left: z.boolean().optional() }),
+  output: ok,
+});
+
+/** Keeps what the user has typed on the host. An empty text says that the box was emptied, often by sending. */
+export const saveDraft = defineRpc({
+  name: "projects.draft.save",
+  input: z.object({ ...pid, agentId: z.string(), text: z.string() }),
+  output: ok,
+});
+/** Hands over what was typed for an agent that the conversation has since moved on from. */
+export const takeDraft = defineRpc({
+  name: "projects.draft.take",
+  input: z.object({ ...pid, agentId: z.string() }),
+  output: z.object({ text: z.string() }),
+});
+
+/** Earlier messages of a conversation, before the entry `before`. */
+export const readHistory = defineRpc({
+  name: "projects.history",
+  input: z.object({ ...pid, upTo: z.string(), before: z.string() }),
+  output: z.object({ entries: z.array(historyEntry), more: z.boolean() }),
 });
 
 export const sendToProject = defineRpc({
@@ -158,7 +188,8 @@ export const listMemory = defineRpc({
 });
 export const saveMemory = defineRpc({
   name: "projects.memory.save",
-  input: z.object({ ...pid, name: z.string(), text: z.string() }),
+  /** `base` is the `modifiedAt` of the text the edit started from. */
+  input: z.object({ ...pid, name: z.string(), text: z.string(), base: z.string() }),
   output: ok,
 });
 export const deleteMemory = defineRpc({

@@ -1,10 +1,13 @@
 import { mkdir, realpath, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import { execCommand, type PluginServerContext } from "@getpaseo/plugin/server";
+import { EVENT, inert, READY_TEXT } from "../shared/events";
 import {
   type AgentPick,
   type Card,
   groupOf,
+  type HistoryEntry,
+  type HistoryRow,
   type Project,
   ROLE_KEY,
   type Schedule,
@@ -13,16 +16,27 @@ import {
 import { stopAgent } from "./cli";
 import { nextRun } from "./cron";
 import { createFiles, expandHome, MEMORY_INDEX } from "./files";
-import { coordinatorPrompt, rosterText, threadPrompt } from "./prompts";
+import { clip, createHistory, entriesOf, lengthOf, lineOf, nextContext, replyIn, searchIn, tailOf, type TimelineEntry } from "./history";
+import { cardText, coordinatorPrompt, notesPrompt, rosterText, threadLine, threadPrompt } from "./prompts";
 import { readPullRequest } from "./pull-requests";
 import { createRoster } from "./roster";
 import { newId, type Store } from "./store";
+import { summaryOf } from "./text";
 
 const WEEK = 7 * 24 * 3600_000;
 const LIMIT = /usage limit|rate.?limit|limit (was )?reached|hit your .*limit|out of (credits|usage)|quota/i;
 const REPORT_CHARS = 6000;
-/** The project screen reports itself this often; past twice that, the user is not looking. */
-const SEEN_MS = 45_000;
+/** An app that shows a project says so every 10 seconds. After this long without word, it is gone. */
+const SEEN_MS = 25_000;
+/** A long conversation moves to a fresh session once nothing happened in it for this long. */
+const QUIET_MS = 120_000;
+/** What a fresh session is given of the conversation, in characters. */
+const CARRY_CHARS = 28_000;
+/** Paseo keeps up to 64 KiB with a row. */
+const ROW_BYTES = 40_000;
+const NOTES_MS = 15 * 60_000;
+/** A message that was sent can take this long to reach its agent, for example while its images upload. */
+const ON_THE_WAY_MS = 60_000;
 
 const now = () => new Date().toISOString();
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error));
@@ -31,7 +45,8 @@ const slug = (text: string) =>
   text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "thread";
 
 export interface Role {
-  role: "coordinator" | "thread";
+  /** `notes` is a helper that completes the project's memory from an earlier part of the conversation. */
+  role: "coordinator" | "thread" | "notes";
   projectId: string;
   threadId?: string;
 }
@@ -55,17 +70,43 @@ export function createEngine(server: PluginServerContext, store: Store) {
   const paseo = server.paseo;
   const home = path.dirname(path.dirname(server.dataDir));
   const files = createFiles(store.dir);
+  const history = createHistory(store.dir);
   const roster = createRoster(paseo);
-  const watching = new Map<string, number>();
+  /** The project, or the thread on its own, that each of the user's open apps shows. */
+  const watching = new Map<string, { id: string; at: number }>();
   const opening = new Map<string, Promise<string>>();
-  /** Agents whose provider ignores appended instructions. They get them in their first message. */
+  /** Agents whose provider ignores appended instructions. */
+  const ignoresBrief = new Set<string>();
+  /** The instructions that such an agent still has to get, in its first message. */
   const inlineBrief = new Map<string, string>();
+  /** Projects whose conversation is moving to a fresh session. */
+  const moving = new Set<string>();
+  /** Agents a conversation is leaving right now. A message to one of them would be lost. */
+  const leaving = new Set<string>();
+  /** How many messages each conversation's agent was sent, and when the last one came that has not started a turn. */
+  const arrivals = new Map<string, { count: number; waiting: number }>();
+  /** When the message box of an agent was emptied, which is what sending does before the message is on its way. */
+  const emptied = new Map<string, number>();
   let closed = false;
 
-  const isWatched = (projectId: string) => Date.now() - (watching.get(projectId) ?? 0) < SEEN_MS;
+  function messageArrived(agentId: string) {
+    emptied.delete(agentId);
+    arrivals.set(agentId, { count: (arrivals.get(agentId)?.count ?? 0) + 1, waiting: Date.now() });
+  }
+  function turnStarted(agentId: string) {
+    emptied.delete(agentId);
+    const known = arrivals.get(agentId);
+    if (known) known.waiting = 0;
+  }
+  /** Whether the user sent this agent something that it has not started on. */
+  const isAwaiting = (agentId: string) => Date.now() - Math.max(emptied.get(agentId) ?? 0, arrivals.get(agentId)?.waiting ?? 0) < ON_THE_WAY_MS;
+
+  const isWatched = (id: string) => [...watching.values()].some((seen) => seen.id === id && Date.now() - seen.at < SEEN_MS);
 
   async function notify(project: Project, input: { title: string; body: string; threadId?: string; key: string }) {
-    if (project.notify === "off" || isWatched(project.id)) return;
+    if (project.notify === "off" || isWatched(project.id) || (input.threadId && isWatched(input.threadId))) return;
+    // Paseo itself notifies about a chat that was moved in, like any other chat.
+    if (store.state.threads.find((t) => t.id === input.threadId)?.adopted) return;
     const params = { projectId: project.id, ...(input.threadId ? { threadId: input.threadId } : {}) };
     await server.notifications
       .send({
@@ -89,7 +130,7 @@ export function createEngine(server: PluginServerContext, store: Store) {
    */
   async function post(project: Project, id: string, kind: string, data: Record<string, string>) {
     const row: Row = { id, kind, data };
-    if (project.coordinatorBusy) store.change((s) => void (s.outbox[`rows:${project.id}`] ??= []).push(JSON.stringify(row)));
+    if (project.coordinatorBusy || moving.has(project.id)) store.change((s) => void (s.outbox[`rows:${project.id}`] ??= []).push(JSON.stringify(row)));
     else await append(project.id, [row]);
   }
 
@@ -152,7 +193,7 @@ export function createEngine(server: PluginServerContext, store: Store) {
   // ---- Coordinator
 
   /** Instructions and tools for an agent of this plugin, built each time its session opens. */
-  async function briefFor(role: Role): Promise<string> {
+  async function briefFor(role: Role, agentId: string): Promise<string> {
     const project = store.project(role.projectId);
     await files.prepare(project.id);
     const memoryIndex = await files.readMemory(project.id, MEMORY_INDEX);
@@ -160,8 +201,24 @@ export function createEngine(server: PluginServerContext, store: Store) {
     if (role.role === "thread" && role.threadId) {
       return threadPrompt({ project, thread: store.thread(role.threadId), memoryIndex, contextDir });
     }
+    if (role.role === "notes") return notesPrompt({ project, memoryIndex, contextDir });
     const agents = await roster.list(project);
-    return coordinatorPrompt({ project, memoryIndex, contextDir, roster: rosterText(agents) });
+    const before = tailOf(await history.open(project.id, { except: agentId }), 40, CARRY_CHARS, (entry) => Math.min(entry.text.length, 3000) + 40);
+    return coordinatorPrompt({
+      project, memoryIndex, contextDir, roster: rosterText(agents),
+      threads: store.threadsOf(project.id), earlier: before.map((entry) => lineOf(entry, textOf, 3000)).join("\n\n"),
+    });
+  }
+
+  /** What an entry says, with the thread or card behind it in words. */
+  function textOf(entry: HistoryEntry): string {
+    if (entry.kind === "user" || entry.kind === "reply") return entry.text;
+    if (entry.kind === "thread") {
+      const item = store.state.threads.find((t) => t.id === entry.text);
+      return item ? `The thread "${item.title}" (${item.id}) was started.` : "A thread was started that has been deleted since.";
+    }
+    const found = store.state.cards.find((c) => c.id === entry.text);
+    return found ? cardText(found) : "";
   }
 
   function withBrief(agentId: string, text: string): string {
@@ -169,6 +226,22 @@ export function createEngine(server: PluginServerContext, store: Store) {
     if (!brief) return text;
     inlineBrief.delete(agentId);
     return `<project-brief>\n${brief}\n</project-brief>\n\n${text}`;
+  }
+
+  /** Messages of this plugin on their way to a coordinator. When one is refused, it is sent again from the outbox. */
+  const outgoing = new Set<string>();
+  async function deliverTo(agentId: string, text: string) {
+    const brief = inlineBrief.get(agentId);
+    const message = withBrief(agentId, text);
+    outgoing.add(message);
+    try {
+      await paseo.agents.ref(agentId).send(message, { activeTurnBehavior: "queue" });
+    } catch (error) {
+      if (brief) inlineBrief.set(agentId, brief);
+      throw error;
+    } finally {
+      outgoing.delete(message);
+    }
   }
 
   function claudeOptions(project: Project, role: Role["role"]) {
@@ -187,27 +260,46 @@ export function createEngine(server: PluginServerContext, store: Store) {
     };
   }
 
-  async function createCoordinator(project: Project): Promise<string> {
-    await files.prepare(project.id);
-    const pick = await roster.complete(project.coordinator, project.permission);
-    const metadata = { [ROLE_KEY]: { role: "coordinator", projectId: project.id } };
-    const workspace = await paseo.workspaces.create({
+  async function conversationWorkspace(project: Project) {
+    return paseo.workspaces.create({
       source: await ownFolder(project, "conversation"),
       title: `${project.name} (project)`,
       background: true,
-      metadata,
+      metadata: { [ROLE_KEY]: { role: "coordinator", projectId: project.id } },
     });
-    const agent = await workspace.agents.create({
+  }
+
+  /** An agent for the conversation: the saved one, or the same as `like`, in its workspace. */
+  async function createAgent(project: Project, like?: LiveAgent) {
+    await files.prepare(project.id);
+    const pick: AgentPick = like?.model
+      ? { provider: like.provider, model: like.model, modeId: like.currentModeId ?? undefined, thinkingOptionId: like.thinkingOptionId ?? undefined }
+      : await roster.complete(project.coordinator, project.permission);
+    const metadata = { [ROLE_KEY]: { role: "coordinator", projectId: project.id } };
+    const workspace = like?.workspaceId ? paseo.workspaces.ref(like.workspaceId) : await conversationWorkspace(project);
+    return workspace.agents.create({
       title: project.name,
       metadata,
+      // Paseo sends no notifications of its own about background agents. This plugin sends them.
+      background: true,
       config: {
         provider: `${pick.provider}/${pick.model}`,
         modeId: pick.modeId,
         thinkingOptionId: pick.thinkingOptionId,
-        ...(pick.provider === "claude" ? { options: claudeOptions(project, "coordinator") } : {}),
+        ...(like?.options || pick.provider === "claude"
+          ? { options: { ...like?.options, ...(pick.provider === "claude" ? claudeOptions(project, "coordinator") : {}) } }
+          : {}),
       },
     });
-    store.patchProject(project.id, { coordinatorAgentId: agent.id, coordinatorBusy: false, coordinatorResumeAt: null });
+  }
+
+  async function createCoordinator(project: Project): Promise<string> {
+    const agent = await createAgent(project);
+    if (!store.state.projects.includes(project)) {
+      await agent.archive().catch(() => {});
+      throw new Error("The project was deleted.");
+    }
+    store.patchProject(project.id, { coordinatorAgentId: agent.id, coordinatorBusy: false, coordinatorResumeAt: null, coordinatorContext: null });
     return agent.id;
   }
 
@@ -220,6 +312,7 @@ export function createEngine(server: PluginServerContext, store: Store) {
       if (project.coordinatorAgentId) {
         const current = await paseo.agents.ref(project.coordinatorAgentId).refresh();
         if (current && !current.agent.archivedAt) return project.coordinatorAgentId;
+        await keepConversation(projectId, project.coordinatorAgentId, true);
       }
       return createCoordinator(project);
     })();
@@ -229,6 +322,354 @@ export function createEngine(server: PluginServerContext, store: Store) {
     } finally {
       opening.delete(projectId);
     }
+  }
+
+  /** Opens the conversation for the user. */
+  async function openConversation(projectId: string): Promise<string> {
+    const agentId = await ensureCoordinator(projectId);
+    prime(projectId, agentId, "ready");
+    return agentId;
+  }
+
+  /**
+   * The user's own message goes to the agent as it is. An agent that takes its instructions in a
+   * message gets them ahead of that. `continued` shows the user a note, which `ready` does not.
+   */
+  function prime(projectId: string, agentId: string, type: "ready" | "continued") {
+    if (!inlineBrief.has(agentId) || store.project(projectId).coordinatorBusy || store.state.outbox[projectId]?.length) return;
+    tell(projectId, primer(type));
+  }
+  const primer = (type: "ready" | "continued") =>
+    `<project-event type="${type}">These are your instructions. Nothing is asked of you yet. Reply with only: ${READY_TEXT}</project-event>`;
+
+  // ---- Long conversations
+
+  type LiveAgent = NonNullable<Awaited<ReturnType<ReturnType<typeof paseo.agents.ref>["refresh"]>>>["agent"];
+
+  async function timelineOf(agentId: string): Promise<TimelineEntry[]> {
+    const { timeline } = paseo.agents.ref(agentId);
+    let page = await timeline.refetch({ direction: "tail", limit: 500 });
+    const entries = [...page.entries];
+    while (page.hasOlder && page.startCursor) {
+      page = await timeline.refetch({ direction: "before", cursor: page.startCursor, limit: 500 });
+      if (page.entries.length === 0) break;
+      entries.unshift(...page.entries);
+    }
+    return entries;
+  }
+
+  /**
+   * Writes what an agent held of the conversation to the project's history. `closed` says that
+   * the user started over, so later sessions do not go on from it.
+   */
+  async function keepConversation(projectId: string, agentId: string, closed: boolean): Promise<string | null> {
+    try {
+      const found = await paseo.agents.ref(agentId).refresh();
+      if (!found) return null;
+      const key = history.keyOf(found.agent);
+      const entries = entriesOf(await timelineOf(agentId), key);
+      if (!store.state.projects.some((p) => p.id === projectId)) return null;
+      await history.save(projectId, key, { agentId, closed, entries });
+      if (closed) store.patchProject(projectId, { notesDue: withPart(store.project(projectId), key, entries) });
+      return key;
+    } catch (error) {
+      console.error("Could not keep the conversation", messageOf(error));
+      return null;
+    }
+  }
+  /** Only a part in which the user wrote something can hold a decision. */
+  const withPart = (project: Project, key: string, entries: readonly HistoryEntry[]) =>
+    entries.some((entry) => entry.kind === "user" && !EVENT.test(entry.text)) ? [...new Set([...project.notesDue, key])] : project.notesDue;
+
+  /** The coordinator's agent when nothing is going on in it, else null. */
+  async function freeAgent(agentId: string, urgent: boolean): Promise<LiveAgent | null> {
+    const handle = paseo.agents.ref(agentId);
+    const [found, queue, work] = await Promise.all([
+      handle.refresh(),
+      handle.queue.list().catch(() => null),
+      urgent ? [] : handle.backgroundWork.list().catch(() => []),
+    ]);
+    if (!found || found.agent.archivedAt) return null;
+    const { agent } = found;
+    const busy = agent.status === "running" || agent.status === "initializing" || agent.pendingPermissions.length > 0;
+    return busy || (queue?.items.length ?? 0) > 0 || work.length > 0 ? null : agent;
+  }
+
+  /** Whether the user is writing to the coordinator. A quiet move waits as long as the box holds text. */
+  function isWriting(project: Project, urgent: boolean): boolean {
+    if (!project.coordinatorAgentId) return false;
+    if (isAwaiting(project.coordinatorAgentId)) return true;
+    const draft = store.state.drafts[project.id];
+    return draft?.agentId === project.coordinatorAgentId && (!urgent || Date.now() - Date.parse(draft.at) < QUIET_MS);
+  }
+
+  function saveDraft(projectId: string, agentId: string, text: string) {
+    if (text) store.change((s) => void (s.drafts[projectId] = { agentId, text, at: now() }));
+    else {
+      emptied.set(agentId, Date.now());
+      if (store.state.drafts[projectId]?.agentId === agentId) store.change((s) => void delete s.drafts[projectId]);
+    }
+  }
+  /** The first app that shows the agent the conversation moved to gets what was typed for the one before. */
+  function takeDraft(projectId: string, agentId: string): string {
+    const draft = store.state.drafts[projectId];
+    if (!draft || draft.agentId === agentId || agentId !== store.project(projectId).coordinatorAgentId) return "";
+    store.change((s) => void delete s.drafts[projectId]);
+    return draft.text;
+  }
+
+  /** What the user can change in the message box without sending anything. */
+  const settingsOf = (agent: LiveAgent) => JSON.stringify([agent.model, agent.currentModeId, agent.thinkingOptionId, agent.options]);
+
+  /** When a project's conversation may try to move again after a move that failed. */
+  const moveAfter = new Map<string, number>();
+
+  /**
+   * Moves a long conversation to a fresh session. It goes on from the last messages, the state of
+   * the threads and the project's memory. The user keeps the whole conversation in front of them.
+   */
+  async function moveConversation(projectId: string, urgent: boolean): Promise<void> {
+    const project = store.project(projectId);
+    const oldId = project.coordinatorAgentId;
+    if (!oldId || moving.has(projectId) || opening.has(projectId) || Date.now() < (moveAfter.get(projectId) ?? 0)) return;
+    moving.add(projectId);
+    let left = false;
+    /** The agent to go on with when the move is called off. The user may have cleared the chat meanwhile. */
+    async function stay(): Promise<string> {
+      const current = store.state.projects.find((p) => p.id === projectId);
+      if (!current || current.coordinatorAgentId || current.paused || current.archivedAt) return oldId ?? "";
+      await keepConversation(projectId, oldId ?? "", true);
+      return createCoordinator(current);
+    }
+    const run = (async () => {
+      const sent = arrivals.get(oldId)?.count;
+      const old = await freeAgent(oldId, urgent);
+      if (!old) return stay();
+      const key = history.keyOf(old);
+      const entries = entriesOf(await timelineOf(oldId), key);
+      // Saved first, because the new agent's instructions are built from it.
+      await history.save(projectId, key, { agentId: oldId, closed: false, entries });
+      const agent = await createAgent(project, old);
+      try {
+        const row = await historyRowFor(projectId, key);
+        await agent.timeline.append({ type: "plugin", id: "history", kind: "project-history", version: 1, data: { ...row } });
+        leaving.add(oldId);
+        const free = await freeAgent(oldId, urgent);
+        // The user may have written, changed the model, paused or deleted the project while the new agent was made.
+        const current = store.state.projects.find((p) => p.id === projectId);
+        if (free && settingsOf(free) === settingsOf(old) && current?.coordinatorAgentId === oldId && arrivals.get(oldId)?.count === sent && !isWriting(current, urgent) && !current.coordinatorBusy && !current.paused && !current.archivedAt) {
+          store.patchProject(projectId, { coordinatorAgentId: agent.id, coordinatorContext: null, notesDue: withPart(current, key, entries) });
+          store.change((s) => void (s.former[oldId] = projectId));
+          left = true;
+        }
+      } finally {
+        if (!left) await agent.archive().catch(() => {});
+      }
+      if (!left) return stay();
+      if (inlineBrief.has(agent.id)) {
+        // Sent before anything else, because the app shows the new agent now and the user can write to it.
+        store.patchProject(projectId, { coordinatorBusy: true });
+        await deliverTo(agent.id, primer("continued")).catch(() => store.patchProject(projectId, { coordinatorBusy: false }));
+      }
+      await paseo.agents.ref(oldId).archive().catch((error) => console.error("Could not archive the earlier session", messageOf(error)));
+      return agent.id;
+    })();
+    opening.set(projectId, run);
+    try {
+      await run;
+    } catch (error) {
+      moveAfter.set(projectId, Date.now() + 10 * 60_000);
+      console.error("Could not move the conversation to a fresh session", messageOf(error));
+    } finally {
+      opening.delete(projectId);
+      moving.delete(projectId);
+      leaving.delete(oldId);
+    }
+    if (!store.state.projects.some((p) => p.id === projectId)) return;
+    if (!store.project(projectId).coordinatorBusy) await postHeld(projectId);
+    void flush(projectId);
+    if (left) void takeOverNotes(projectId);
+  }
+
+  async function historyRowFor(projectId: string, upTo: string): Promise<HistoryRow> {
+    const entries = await history.open(projectId, { upTo });
+    const shown = tailOf(entries, 16, ROW_BYTES, (entry) => Buffer.byteLength(JSON.stringify(entry)));
+    // One message alone can be larger than a row may be.
+    const fitting = shown.map((entry) => (Buffer.byteLength(entry.text) > ROW_BYTES ? { ...entry, text: clip(entry.text, ROW_BYTES / 4) } : entry));
+    return { projectId, upTo, entries: fitting, more: shown.length < entries.length };
+  }
+
+  async function readHistory(projectId: string, upTo: string, before: string) {
+    const entries = await history.open(projectId, { upTo });
+    const end = entries.findIndex((entry) => entry.id === before);
+    if (end < 0) return { entries: [], more: false };
+    const page = tailOf(entries.slice(0, end), 30, 400_000, (entry) => entry.text.length);
+    return { entries: page, more: page.length < end };
+  }
+
+  async function searchConversation(projectId: string, query: string): Promise<string> {
+    const entries = await history.all(projectId);
+    const hits = searchIn(entries, query, textOf);
+    if (hits.length === 0) return `Nothing found for "${query}" in ${entries.length} earlier messages. Try fewer or other words. Messages of this session are not included, because you still see them.`;
+    const shown = hits.slice(0, 8).map(({ entry, at }) => {
+      const text = textOf(entry);
+      const from = Math.max(0, at - 250);
+      const part = `${from > 0 ? "…" : ""}${text.slice(from, at + 450)}${at + 450 < text.length ? "…" : ""}`;
+      return `${entry.id} ${lineOf(entry, () => part, 800)}`;
+    });
+    return `${hits.length} ${hits.length === 1 ? "message matches" : "messages match"}${hits.length > 8 ? ", the best 8 are shown" : ""}. Pass an ID as \`message\` to read one in full.\n\n${shown.join("\n\n")}`;
+  }
+
+  async function readMessage(projectId: string, id: string): Promise<string> {
+    const entries = await history.all(projectId);
+    const index = entries.findIndex((entry) => entry.id === id.trim());
+    if (index < 0) throw new Error(`No message ${id}. Use an ID from the search results.`);
+    return entries
+      .slice(Math.max(0, index - 2), index + 3)
+      .map((entry) => (entry.id === id.trim() ? lineOf(entry, textOf, 30_000, 30_000) : lineOf(entry, textOf, 800)))
+      .join("\n\n");
+  }
+
+  // ---- Memory of earlier parts
+
+  /** `like` is the agent that the helper runs on, as the coordinator names it. */
+  interface NotesJob { agentId: string; key: string; startedAt: string; like: { provider: string; model: string } }
+  const notesJobs = new Map<string, NotesJob | "starting">();
+  /** When to try again after a failure. `limited` is the agent whose usage limit stopped the helper. */
+  const notesAfter = new Map<string, { at: number; tries: number; limited?: { provider: string; model: string } }>();
+
+  /**
+   * Has a helper read the parts of the conversation that the coordinator no longer sees, one at a
+   * time, and save the decisions that memory lacks.
+   */
+  async function takeOverNotes(projectId: string): Promise<void> {
+    const project = store.state.projects.find((p) => p.id === projectId);
+    const key = project?.notesDue[0];
+    if (!project || !key || closed || project.paused || project.archivedAt || notesJobs.has(projectId)) return;
+    const wait = notesAfter.get(projectId);
+    if (wait && !wait.limited && Date.now() < wait.at) return;
+    notesJobs.set(projectId, "starting");
+    try {
+      const { entries } = await history.read(projectId, key);
+      const live = project.coordinatorAgentId ? (await paseo.agents.ref(project.coordinatorAgentId).refresh())?.agent : null;
+      const { provider, model } = live?.model ? { provider: live.provider, model: live.model } : project.coordinator;
+      // A usage limit holds up only the agent that hit it.
+      if (wait?.limited?.provider === provider && wait.limited.model === model && Date.now() < wait.at) return void notesJobs.delete(projectId);
+      const pick = await roster.complete({ provider, model }, "ask");
+      const workspace = live?.workspaceId ? paseo.workspaces.ref(live.workspaceId) : await conversationWorkspace(project);
+      const agent = await workspace.agents.create({
+        title: `${project.name}: memory`,
+        metadata: { [ROLE_KEY]: { role: "notes", projectId } },
+        background: true,
+        config: { provider: `${pick.provider}/${pick.model}`, modeId: pick.modeId },
+      });
+      // The project can be paused or deleted while the helper is made.
+      if (notesJobs.get(projectId) !== "starting") return void (await agent.archive());
+      notesJobs.set(projectId, { agentId: agent.id, key, startedAt: now(), like: { provider, model } });
+      // Reports are other agents' work, which their threads keep. The user's own words matter most.
+      const text = entries.map((entry) => lineOf(entry, textOf, 12_000, 4000)).join("\n\n");
+      const fitting = text.length > 240_000 ? entries.map((entry) => lineOf(entry, textOf, 2000)).join("\n\n") : text;
+      await agent.send(withBrief(agent.id, `<conversation>\n${fitting}\n</conversation>\n\nCheck this part of the conversation against the project memory, and save what is missing.`), { activeTurnBehavior: "queue" });
+    } catch (error) {
+      await notesFailed(projectId, key, messageOf(error));
+    }
+  }
+
+  async function notesFailed(projectId: string, key: string, reason: string, limited?: { provider: string; model: string }) {
+    const job = notesJobs.get(projectId);
+    notesJobs.delete(projectId);
+    if (job && job !== "starting") await paseo.agents.ref(job.agentId).archive().catch(() => {});
+    const failures = notesAfter.get(projectId)?.tries ?? 0;
+    const tries = limited ? failures : failures + 1;
+    const at = limited ? Date.parse(await resumeTime(limited.provider, limited.model)) : Date.now() + 10 * 60_000;
+    notesAfter.set(projectId, { at, tries, limited });
+    console.error("Could not complete the project memory", reason);
+    if (tries < 5) return;
+    // The part stays in the history, where the coordinator can still look things up.
+    notesAfter.delete(projectId);
+    dropPart(projectId, key);
+  }
+  const dropPart = (projectId: string, key: string) =>
+    store.change((s) => {
+      const project = s.projects.find((p) => p.id === projectId);
+      if (project) project.notesDue = project.notesDue.filter((item) => item !== key);
+    });
+
+  async function notesTurnEnded(projectId: string, agentId: string, outcome: Outcome) {
+    const job = notesJobs.get(projectId);
+    const handle = paseo.agents.ref(agentId);
+    const usage = (await handle.refresh().catch(() => null))?.agent;
+    store.change((s) => {
+      const project = s.projects.find((p) => p.id === projectId);
+      if (project) project.coordinatorTokens += taken(usage?.lastUsage);
+    });
+    // A helper from before a restart. Its part is still due and gets a new one.
+    if (!job || job === "starting" || job.agentId !== agentId) return void (await handle.archive().catch(() => {}));
+    if (outcome.kind !== "completed") {
+      const reason = outcome.kind === "failed" ? outcome.error.message : outcome.reason;
+      return notesFailed(projectId, job.key, reason, LIMIT.test(reason) ? job.like : undefined);
+    }
+    notesJobs.delete(projectId);
+    notesAfter.delete(projectId);
+    dropPart(projectId, job.key);
+    await handle.archive().catch(() => {});
+    const saved = (await files.listMemory(projectId)).filter((file) => file.name !== MEMORY_INDEX && file.modifiedAt > job.startedAt);
+    if (saved.length > 0) {
+      unshared.set(projectId, [...new Set([...(unshared.get(projectId) ?? []), ...saved.map((file) => file.name)])]);
+      await shareNotes(projectId);
+    }
+    void takeOverNotes(projectId);
+  }
+
+  /** Notes that were saved after the coordinator's session opened, by project. */
+  const unshared = new Map<string, string[]>();
+  /** Lets the coordinator know of them once it is free. The tick tries again while it is not. */
+  async function shareNotes(projectId: string) {
+    const names = unshared.get(projectId);
+    const project = store.state.projects.find((p) => p.id === projectId);
+    if (!names || project?.coordinatorBusy || moving.has(projectId) || opening.has(projectId)) return;
+    const agentId = project?.coordinatorAgentId;
+    // A session that is still to open reads the memory then.
+    if (!agentId) return void unshared.delete(projectId);
+    if (inlineBrief.has(agentId)) {
+      const brief = await briefFor({ role: "coordinator", projectId }, agentId);
+      if (inlineBrief.has(agentId)) inlineBrief.set(agentId, brief);
+      return void unshared.delete(projectId);
+    }
+    if (ignoresBrief.has(agentId)) {
+      unshared.delete(projectId);
+      const index = (await files.readMemory(projectId, MEMORY_INDEX)).split("\n").filter((line) => names.some((name) => line.includes(`](${name})`)));
+      return tell(projectId, `<project-event type="memory">These notes were just added to project memory from earlier messages:\n${inert(index.join("\n"))}\nNothing is asked of you. Reply with only: ${READY_TEXT}</project-event>`);
+    }
+    // Opening the session again puts them in its instructions.
+    if (!(await freeAgent(agentId, false)) || isAwaiting(agentId)) return;
+    unshared.delete(projectId);
+    await paseo.agents.ref(agentId).reload().catch(() => void unshared.set(projectId, names));
+  }
+
+  /** A turn that was cut off, for example by a crash, leaves the project marked as busy. */
+  async function syncCoordinator(projectId: string) {
+    const agentId = store.state.projects.find((p) => p.id === projectId)?.coordinatorAgentId;
+    if (!agentId || opening.has(projectId) || moving.has(projectId) || isAwaiting(agentId) || !(await freeAgent(agentId, true))) return;
+    if (isAwaiting(agentId)) return;
+    store.patchProject(projectId, { coordinatorBusy: false });
+    await postHeld(projectId);
+  }
+
+  function stopNotes(projectId: string) {
+    const job = notesJobs.get(projectId);
+    notesJobs.delete(projectId);
+    if (job && job !== "starting") void paseo.agents.ref(job.agentId).archive().catch(() => {});
+  }
+
+  /** Moves conversations that became long, once they are quiet or cannot wait. */
+  function checkLength(project: Project): Promise<unknown> | null {
+    const length = lengthOf(project.coordinatorContext);
+    if (length === "fine" || !project.coordinatorContext || project.coordinatorBusy || project.coordinatorResumeAt || project.paused || project.archivedAt) return null;
+    if (isWriting(project, length === "full")) return null;
+    if (length === "full") return moveConversation(project.id, true);
+    const quiet = Date.now() - Date.parse(project.coordinatorContext.at) > QUIET_MS && !store.state.outbox[project.id]?.length;
+    return quiet && !isWatched(project.id) ? moveConversation(project.id, false) : null;
   }
 
   /** Queues a message for the coordinator. Messages that arrive while it works go out together. */
@@ -241,21 +682,34 @@ export function createEngine(server: PluginServerContext, store: Store) {
     const project = store.state.projects.find((p) => p.id === projectId);
     const waiting = store.state.outbox[projectId] ?? [];
     if (!project || closed || project.paused || project.archivedAt || project.coordinatorBusy || waiting.length === 0) return;
-    if (project.coordinatorResumeAt) return;
+    if (project.coordinatorResumeAt || moving.has(projectId)) return;
     store.change((s) => {
       s.outbox[projectId] = [];
       project.coordinatorBusy = true;
     });
+    let notes: string[] = [];
+    let agentId: string | null = null;
+    /** The user can start over while this is on its way. */
+    const isReplaced = () => agentId !== null && project.coordinatorAgentId !== agentId;
     try {
-      const agentId = await ensureCoordinator(projectId);
+      agentId = await ensureCoordinator(projectId);
       store.patchProject(projectId, { coordinatorBusy: true });
-      await paseo.agents.ref(agentId).send(withBrief(agentId, [...noteText(projectId), ...waiting].join("\n\n")), { activeTurnBehavior: "queue" });
+      notes = takeNotes(projectId);
+      const noted = notes.length > 0 ? [`<project-event type="notes">\n${notes.join("\n")}\n</project-event>`] : [];
+      // The user's own words come last, so that they are told apart from what others wrote.
+      const own = waiting.filter((text) => !EVENT.test(text));
+      await deliverTo(agentId, [...noted, ...waiting.filter((text) => EVENT.test(text)), ...own].join("\n\n"));
+      if (isReplaced()) throw new Error("The conversation was started over.");
     } catch (error) {
       console.error("Could not reach the coordinator", messageOf(error));
+      if (!store.state.projects.includes(project)) return;
       store.change((s) => {
         s.outbox[projectId] = [...waiting, ...(s.outbox[projectId] ?? [])];
-        project.coordinatorBusy = false;
+        if (notes.length > 0) s.outbox[`note:${projectId}`] = [...notes, ...(s.outbox[`note:${projectId}`] ?? [])];
+        // The new conversation may be at work already.
+        if (!isReplaced()) project.coordinatorBusy = false;
       });
+      if (isReplaced()) void flush(projectId);
     }
   }
 
@@ -359,6 +813,7 @@ export function createEngine(server: PluginServerContext, store: Store) {
     const agent = await workspace.agents.create({
       title: item.title,
       metadata,
+      background: true,
       config: {
         provider: `${pick.provider}/${pick.model}`,
         modeId: pick.modeId,
@@ -386,13 +841,14 @@ export function createEngine(server: PluginServerContext, store: Store) {
   function report(item: Thread, status: string, text: string) {
     const pr = item.pr ? ` pr="${item.pr.url}"` : "";
     const body = text.length > REPORT_CHARS ? `${text.slice(0, REPORT_CHARS)}\n[cut; read the rest with thread_read]` : text;
-    return `<thread-report thread="${item.id}" title="${attribute(item.title)}" agent="${item.provider}/${item.model}" status="${status}"${pr}>\n${body}\n</thread-report>`;
+    return `<thread-report thread="${item.id}" title="${attribute(item.title)}" agent="${item.provider}/${item.model}" status="${status}"${pr}>\n${inert(body)}\n</thread-report>`;
   }
 
   /** Sends a message to a thread. `report` says whether the coordinator hears how it ends. */
   async function messageThread(threadId: string, text: string, options: { report: boolean }) {
     const item = store.thread(threadId);
-    if (store.project(item.projectId).paused) throw new Error("The project is paused.");
+    const project = store.project(item.projectId);
+    if (project.paused || project.archivedAt) throw new Error(`The project is ${project.archivedAt ? "archived" : "paused"}.`);
     if (!item.agentId) throw new Error("The thread has not started yet.");
     store.patchThread(threadId, {
       resolvedAt: null, status: "working", error: null, resumeAt: null, activeAt: now(),
@@ -464,31 +920,14 @@ export function createEngine(server: PluginServerContext, store: Store) {
     // Reopening gives the chat the project's tools. A running turn is not worth interrupting for them.
     if (agent.status !== "running") await handle.reload().catch(() => {});
     await post(project, item.id, "project-thread", { threadId: item.id });
-    tell(projectId, `<project-event type="moved">The user moved an existing chat into this project as the thread "${attribute(item.title)}" (${item.id}). Its last message was:\n${reply.slice(0, 1500)}\nAcknowledge it in one sentence.</project-event>`);
+    tell(projectId, `<project-event type="moved">The user moved an existing chat into this project as the thread "${attribute(item.title)}" (${item.id}). Its last message was:\n${inert(reply.slice(0, 1500))}\nAcknowledge it in one sentence.</project-event>`);
     return item;
   }
 
   async function lastReply(agentId: string, turnId?: string | null): Promise<string> {
     const page = await paseo.agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
     const own = turnId ? page.entries.filter((entry) => entry.turnId === turnId) : page.entries;
-    let text = "";
-    let previous = "";
-    for (const { item } of own) {
-      if (item.type === "user_message" || item.type === "tool_call") {
-        // Only the message after the last tool call is the reply; earlier text is narration.
-        if (text) previous = text;
-        text = "";
-      } else if (item.type === "assistant_message") text += item.text;
-    }
-    return (text || previous).trim();
-  }
-
-  function summaryOf(text: string): string {
-    const lines = text.split("\n");
-    // A heading says little on its own, so it is the summary only when there is nothing else.
-    const body = lines.filter((l) => !/^\s*(#|```|\|)/.test(l) && l.trim());
-    const line = (body.length > 0 ? body : lines).map((l) => l.replace(/^[#>*\-\s]+|[*`_]/g, "").trim()).find((l) => l.length > 0);
-    return (line ?? "").slice(0, 200);
+    return replyIn(own);
   }
 
   const taken = (usage: { inputTokens?: number; outputTokens?: number } | null | undefined) =>
@@ -521,6 +960,7 @@ export function createEngine(server: PluginServerContext, store: Store) {
     store.patchProject(project.id, {
       coordinatorBusy: found?.agent.status === "running",
       coordinatorTokens: project.coordinatorTokens + taken(found?.agent.lastUsage),
+      coordinatorContext: nextContext(project.coordinatorContext, found?.agent.lastUsage),
       ...(outcome.kind === "completed" && text ? { lastPostAt: now() } : {}),
       ...(isWatched(project.id) ? { lastSeenAt: now() } : {}),
     });
@@ -533,13 +973,23 @@ export function createEngine(server: PluginServerContext, store: Store) {
     } else if (outcome.kind === "completed" && text) {
       void notify(project, { title: project.name, body: summaryOf(text), key: `post:${turnId ?? now()}` });
     }
+    // The user's message can reach an agent before its instructions do.
+    prime(project.id, agentId, "continued");
+    // Messages that wait go to the fresh session when this one is full.
+    if (lengthOf(project.coordinatorContext) === "full") await checkLength(project);
     void flush(project.id);
   }
 
   async function resumeTime(provider: string, model: string): Promise<string> {
-    const reset = await roster.resetTime(provider, model);
-    // A minute of slack past the reset; an hour when the provider does not say when it is.
-    return new Date(reset ? Date.parse(reset) + 60_000 : Date.now() + 3600_000).toISOString();
+    const { reset, guess } = await roster.retryTimes(provider, model);
+    return new Date(reset ?? guess).toISOString();
+  }
+
+  /** Corrects a guessed resume time once the provider's usage shows which limit was hit. */
+  async function correctResume(agent: { provider: string; model: string }, read: () => string | null, save: (time: string) => void) {
+    const { reset } = await roster.retryTimes(agent.provider, agent.model);
+    // The agent may have continued while the usage loaded.
+    if (reset && read() !== null) save(new Date(reset).toISOString());
   }
 
   async function threadTurnEnded(item: Thread, turnId: string | null, outcome: Outcome) {
@@ -603,7 +1053,7 @@ export function createEngine(server: PluginServerContext, store: Store) {
     ];
     await messageThread(
       item.id,
-      `<pull-request-event url="${found.pr.url}" summary="${newFailure ? "Checks failed" : "New review comments"}">\n${parts.join("\n\n")}\n</pull-request-event>`,
+      `<pull-request-event url="${found.pr.url}" summary="${newFailure ? "Checks failed" : "New review comments"}">\n${inert(parts.join("\n\n"))}\n</pull-request-event>`,
       { report: false },
     );
   }
@@ -624,24 +1074,40 @@ export function createEngine(server: PluginServerContext, store: Store) {
     const ids = new Set(active.map((p) => p.id));
     const jobs: Promise<unknown>[] = [];
     for (const item of store.state.schedules) {
-      if (item.enabled && ids.has(item.projectId) && item.nextRunAt && item.nextRunAt <= time) jobs.push(runSchedule(item));
+      if (!item.enabled || !item.nextRunAt || item.nextRunAt > time) continue;
+      if (ids.has(item.projectId)) jobs.push(runSchedule(item));
+      // A run that comes due while the project is paused or archived is skipped, not run late.
+      else store.patchSchedule(item.id, { nextRunAt: nextRun(item.cron, new Date())?.toISOString() ?? null });
     }
     for (const project of active) {
       if (project.coordinatorResumeAt && project.coordinatorResumeAt <= time) {
         store.patchProject(project.id, { coordinatorResumeAt: null });
         tell(project.id, `<project-event type="resume">Your usage limit has reset. Continue where you left off.</project-event>`);
       } else jobs.push(flush(project.id));
+      const move = checkLength(project);
+      if (move) jobs.push(move);
+      const job = notesJobs.get(project.id);
+      if (job && job !== "starting" && Date.now() - Date.parse(job.startedAt) > NOTES_MS) jobs.push(notesFailed(project.id, job.key, "It took too long."));
+      else jobs.push(takeOverNotes(project.id));
+      if (unshared.has(project.id)) jobs.push(shareNotes(project.id));
     }
     for (const item of store.state.threads) {
-      if (!ids.has(item.projectId)) continue;
+      if (!ids.has(item.projectId) || item.resolvedAt) continue;
       if (item.resumeAt && item.resumeAt <= time) {
         jobs.push(messageThread(item.id, `<project-event type="resume">Your usage limit has reset. Continue where you left off.</project-event>`, { report: item.reportDue }));
       }
     }
     if (Date.now() - lastSlow > 60_000) {
       lastSlow = Date.now();
+      for (const item of active) {
+        const notes = notesAfter.get(item.id);
+        if (notes?.limited && notes.at > Date.now()) jobs.push(correctResume(notes.limited, () => "", (time) => void (notes.at = Date.parse(time))));
+        if (item.coordinatorBusy) jobs.push(syncCoordinator(item.id));
+        if (item.coordinatorResumeAt) jobs.push(correctResume(item.coordinator, () => item.coordinatorResumeAt, (time) => store.patchProject(item.id, { coordinatorResumeAt: time })));
+      }
       for (const item of store.state.threads) {
         if (!ids.has(item.projectId) || item.resolvedAt) continue;
+        if (item.resumeAt) jobs.push(correctResume(item, () => item.resumeAt, (time) => store.patchThread(item.id, { resumeAt: time })));
         if (Date.now() - Date.parse(item.activeAt) > WEEK && groupOf(item) === "idle") {
           store.patchThread(item.id, { resolvedAt: time });
         } else if (item.status === "working" || item.status === "waiting") jobs.push(syncThread(item.id));
@@ -667,7 +1133,7 @@ export function createEngine(server: PluginServerContext, store: Store) {
       excludedAgents: [], agentNotes: {}, repos: input.repos, folders: [], permission: "auto", continueAfterLimit: true,
       allowAccess: false, allowMessages: true, trustedPeers: [], notify: "default", paused: false, archivedAt: null,
       createdAt: now(), coordinatorAgentId: null, coordinatorBusy: false, coordinatorTokens: 0, lastPostAt: null,
-      lastSeenAt: now(), coordinatorResumeAt: null,
+      lastSeenAt: now(), coordinatorResumeAt: null, coordinatorContext: null, notesDue: [],
     };
     await files.prepare(project.id);
     const problems: string[] = [];
@@ -688,6 +1154,7 @@ export function createEngine(server: PluginServerContext, store: Store) {
 
   async function pauseProject(projectId: string) {
     store.patchProject(projectId, { paused: true });
+    stopNotes(projectId);
     const project = store.project(projectId);
     const running = store.threadsOf(projectId).filter((t) => t.status === "working" || t.status === "waiting");
     const ids = [...running.map((t) => t.agentId), project.coordinatorAgentId].filter((id) => id !== null);
@@ -702,15 +1169,22 @@ export function createEngine(server: PluginServerContext, store: Store) {
 
   async function archiveProject(projectId: string) {
     await pauseProject(projectId);
-    store.patchProject(projectId, { paused: false, archivedAt: now() });
+    // Work that waits for a usage limit stops too, so unarchiving starts nothing by itself.
+    for (const item of store.threadsOf(projectId)) {
+      if (item.resumeAt) store.patchThread(item.id, { status: "idle", error: null, resumeAt: null, summary: "Stopped before it finished", reportDue: false });
+    }
+    store.patchProject(projectId, { paused: false, archivedAt: now(), coordinatorResumeAt: null });
   }
 
   async function deleteProject(projectId: string) {
     const project = store.project(projectId);
     if (!project.archivedAt) await pauseProject(projectId);
     for (const item of store.threadsOf(projectId)) await deleteThread(item.id);
-    if (project.coordinatorAgentId) {
-      const handle = paseo.agents.ref(project.coordinatorAgentId);
+    const agentId = project.coordinatorAgentId;
+    if (agentId) {
+      // Archiving the agent of a conversation would save its history, which is about to be deleted.
+      store.patchProject(projectId, { coordinatorAgentId: null });
+      const handle = paseo.agents.ref(agentId);
       const found = await handle.refresh().catch(() => null);
       await handle.archive().catch(() => {});
       if (found?.agent.workspaceId) await paseo.workspaces.ref(found.agent.workspaceId).archive().catch(() => {});
@@ -719,6 +1193,8 @@ export function createEngine(server: PluginServerContext, store: Store) {
       s.projects = s.projects.filter((p) => p.id !== projectId);
       s.schedules = s.schedules.filter((x) => x.projectId !== projectId);
       s.cards = s.cards.filter((c) => c.projectId !== projectId);
+      s.former = Object.fromEntries(Object.entries(s.former).filter(([, id]) => id !== projectId));
+      delete s.drafts[projectId];
       delete s.outbox[projectId];
       delete s.outbox[`note:${projectId}`];
       delete s.outbox[`rows:${projectId}`];
@@ -727,23 +1203,50 @@ export function createEngine(server: PluginServerContext, store: Store) {
     await rm(path.join(store.workRoot, projectId), { recursive: true, force: true });
   }
 
+  /** The next message starts a new conversation. What still reaches the agent of this one is passed on to it. */
+  function leaveCoordinator(projectId: string) {
+    const { coordinatorAgentId } = store.project(projectId);
+    if (coordinatorAgentId) store.change((s) => void (s.former[coordinatorAgentId] = projectId));
+    store.patchProject(projectId, { coordinatorAgentId: null, coordinatorBusy: false, coordinatorContext: null });
+  }
+
   /** Leaves the current conversation in Paseo's history and starts another on the saved agent. */
   async function newConversation(projectId: string) {
-    const previous = store.project(projectId).coordinatorAgentId;
-    const recent = previous ? await lastReply(previous).catch(() => "") : "";
-    if (previous) await paseo.agents.ref(previous).archive().catch(() => {});
-    store.patchProject(projectId, { coordinatorAgentId: null, coordinatorBusy: false });
-    tell(projectId, `<project-event type="new-conversation">The user started a new conversation for this project. Threads, memory and files carried over; call thread_list to see where things stand. The last thing said in the previous conversation was:\n${recent.slice(0, 2000)}\nGreet the user with a two-sentence status.</project-event>`);
+    await opening.get(projectId)?.catch(() => {});
+    // Two devices can ask for it at the same time.
+    if (moving.has(projectId)) return;
+    moving.add(projectId);
+    let recent = "";
+    try {
+      const previous = store.project(projectId).coordinatorAgentId;
+      if (previous) recent = await lastReply(previous).catch(() => "");
+      leaveCoordinator(projectId);
+      if (previous) {
+        const handle = paseo.agents.ref(previous);
+        const waiting = (await handle.queue.list().catch(() => null))?.items ?? [];
+        if (waiting.length > 0) store.change((s) => void (s.outbox[projectId] ??= []).push(...waiting.map((item) => item.text)));
+        await handle.archive().catch(() => {});
+        // Read last, so that it holds what reached the agent until the end.
+        await keepConversation(projectId, previous, true);
+      }
+    } finally {
+      moving.delete(projectId);
+    }
+    tell(projectId, `<project-event type="new-conversation">The user started a new conversation for this project. Threads, memory and files carried over. The last thing said in the previous conversation was:\n${inert(recent.slice(0, 2000))}\nGreet the user with a two-sentence status.</project-event>`);
   }
 
   // ---- Cards
 
+  /** Suggestions being started, so a second device cannot start the same one again. */
+  const starting = new Set<string>();
   async function startSuggestions(cardId: string, itemIds: string[]) {
     const card = store.card(cardId);
     if (card.kind !== "suggestions") throw new Error("Not a list of suggestions.");
     const started: string[] = [];
-    for (const item of card.items.filter((entry) => itemIds.includes(entry.id) && !entry.threadId)) {
-      const result = await startThread(card.projectId, item);
+    for (const item of card.items.filter((entry) => itemIds.includes(entry.id))) {
+      if (item.threadId || starting.has(item.id)) continue;
+      starting.add(item.id);
+      const result = await startThread(card.projectId, item).finally(() => starting.delete(item.id));
       if ("asked" in result) continue;
       store.change(() => void (item.threadId = result.id));
       started.push(`"${item.title}" (${result.id})`);
@@ -754,10 +1257,6 @@ export function createEngine(server: PluginServerContext, store: Store) {
   /** Something the coordinator should know next time it runs, but should not answer now. */
   function note(projectId: string, text: string) {
     store.change((s) => void (s.outbox[`note:${projectId}`] ??= []).push(text));
-  }
-  function noteText(projectId: string): string[] {
-    const notes = takeNotes(projectId);
-    return notes.length > 0 ? [`<project-event type="notes">\n${notes.join("\n")}\n</project-event>`] : [];
   }
   function takeNotes(projectId: string): string[] {
     const notes = store.state.outbox[`note:${projectId}`] ?? [];
@@ -821,7 +1320,7 @@ export function createEngine(server: PluginServerContext, store: Store) {
     }
   }
   function deliver(from: string, to: string, text: string) {
-    tell(to, `<project-message from="${attribute(store.project(from).name)}">\n${text}\n</project-message>`);
+    tell(to, `<project-message from="${attribute(store.project(from).name)}">\n${inert(text)}\n</project-message>`);
   }
   function findProject(name: string, except: string): Project {
     const wanted = name.trim().toLowerCase();
@@ -869,8 +1368,24 @@ export function createEngine(server: PluginServerContext, store: Store) {
 
   // ---- Start
 
+  /** Archives helpers and sessions that a restart left behind in the middle of a move. */
+  async function archiveLeftovers() {
+    let cursor: string | undefined;
+    do {
+      const { entries, pageInfo } = await paseo.agents.list({ filter: { includeBackground: true }, page: { limit: 200, ...(cursor ? { cursor } : {}) } });
+      for (const { agent } of entries) {
+        const role = agent.metadata?.[ROLE_KEY] as Role | undefined;
+        const project = store.state.projects.find((p) => p.id === role?.projectId);
+        const unused = role?.role === "coordinator" && project && project.coordinatorAgentId !== agent.id && (!agent.lastUserMessageAt || store.state.former[agent.id]);
+        if (role?.role === "notes" || unused) await paseo.agents.ref(agent.id).archive().catch(() => {});
+      }
+      cursor = pageInfo.nextCursor ?? undefined;
+    } while (cursor);
+  }
+
   /** Catches up with what happened while the plugin was not running. */
   async function recover() {
+    await archiveLeftovers().catch((error) => console.error("Could not clean up", messageOf(error)));
     const live = store.state.threads.filter((t) => !t.resolvedAt);
     for (const item of live) if (!item.agentId && item.status === "starting") failThread(item.id, "Paseo restarted while this thread was starting.");
     await Promise.allSettled(live.map((item) => syncThread(item.id)));
@@ -891,7 +1406,8 @@ export function createEngine(server: PluginServerContext, store: Store) {
   }
 
   return {
-    files, roster, home, watching, inlineBrief, briefFor, withBrief, ensureCoordinator, tell, flush, note, takeNotes,
+    files, roster, home, watching, leaving, messageArrived, turnStarted, outgoing, leaveCoordinator, saveDraft, takeDraft, ignoresBrief, inlineBrief, briefFor, withBrief, ensureCoordinator, openConversation, tell, flush, note, takeNotes,
+    keepConversation, readHistory, searchConversation, readMessage, notesTurnEnded,
     startThread, messageThread, stopThread, deleteThread, rerouteThread, adoptAgent, syncThread,
     coordinatorTurnEnded, threadTurnEnded, notify, tick, recover, postCard, createProject, pauseProject,
     archiveProject, deleteProject, newConversation, startSuggestions, applySetup, answerApproval, addRepo,

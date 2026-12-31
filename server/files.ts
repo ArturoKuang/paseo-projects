@@ -56,10 +56,23 @@ export function createFiles(dir: (projectId: string) => string) {
   async function readMemory(id: string, name: string) {
     return readFile(memoryPath(id, name), "utf8");
   }
-  async function saveMemory(id: string, name: string, text: string) {
+  /** With `base`, the `modifiedAt` an edit started from, refuses to replace a newer text. */
+  async function saveMemory(id: string, name: string, text: string, base?: string) {
     await prepare(id);
-    await writeFile(memoryPath(id, name), text.endsWith("\n") || text === "" ? text : `${text}\n`);
+    const file = memoryPath(id, name);
+    if (base !== undefined && (await stat(file)).mtime.toISOString() !== base) {
+      throw new Error("This note changed while you were editing. Copy your text, discard the edit to see the new version, then save again.");
+    }
+    await writeFile(file, text.endsWith("\n") || text === "" ? text : `${text}\n`);
   }
+  /** The last change to each project's memory. An agent can save several notes at once, and all share the index. */
+  const changes = new Map<string, Promise<unknown>>();
+  function inTurn<T>(id: string, work: () => Promise<T>): Promise<T> {
+    const next = (changes.get(id) ?? Promise.resolve()).then(work, work);
+    changes.set(id, next);
+    return next;
+  }
+
   /** Adds or replaces a note and its line in the index, so new threads learn that it exists. */
   async function remember(id: string, name: string, text: string, hook: string) {
     const file = path.basename(memoryPath(id, name));
@@ -136,9 +149,9 @@ export function createFiles(dir: (projectId: string) => string) {
     contextDir,
     listMemory,
     readMemory,
-    saveMemory,
-    remember,
-    forget,
+    saveMemory: (...input: Parameters<typeof saveMemory>) => inTurn(input[0], () => saveMemory(...input)),
+    remember: (...input: Parameters<typeof remember>) => inTurn(input[0], () => remember(...input)),
+    forget: (...input: Parameters<typeof forget>) => inTurn(input[0], () => forget(...input)),
     listContext,
     async addPath(id: string, source: string) {
       await prepare(id);
@@ -169,7 +182,8 @@ export function createFiles(dir: (projectId: string) => string) {
       return { text: head.toString("utf8"), truncated: data.length > PREVIEW_BYTES };
     },
     async removeAll(id: string) {
-      await rm(dir(id), { recursive: true, force: true });
+      // Something may still be writing here, for example a move that has just been cut short.
+      await rm(dir(id), { recursive: true, force: true, maxRetries: 5 });
     },
   };
 }

@@ -1,11 +1,11 @@
 import type { PluginTheme } from "@getpaseo/plugin";
 import type { PluginRpcContract } from "@getpaseo/plugin";
-import { Icon, Modal, ProviderIcon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { createContext, type ReactNode, useCallback, useContext, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Dimensions, Modal as NativeModal, Pressable, StyleSheet, Text, type TextStyle, View, type ViewStyle } from "react-native";
+import { Icon, Modal, ProviderIcon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
+import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { ActivityIndicator, Dimensions, Keyboard, Modal as NativeModal, Platform, Pressable, ScrollView, StyleSheet, Text, type TextStyle, View, type ViewStyle } from "react-native";
 import type { input as ZodInput, output as ZodOutput, ZodType } from "zod";
 import { groupOf, type Thread, type ThreadGroup } from "../shared/model";
-import { app } from "./store";
+import { app, errorText } from "./store";
 
 const ThemeContext = createContext<{ theme: PluginTheme; compact: boolean } | null>(null);
 
@@ -167,6 +167,8 @@ export interface MenuItem {
 }
 
 const MENU_WIDTH = 260;
+/** Clears the phone's own navigation bar. Android's row of three buttons is the tallest. */
+const MENU_BOTTOM = Platform.OS === "android" ? 56 : 24;
 
 /** An anchored menu on wide layouts and a bottom sheet on phones. */
 export function Menu({ items, children, label, title }: {
@@ -187,7 +189,7 @@ export function Menu({ items, children, label, title }: {
     });
   }, []);
   const box: ViewStyle = compact
-    ? { position: "absolute", left: 8, right: 8, bottom: 24, maxHeight: "70%" }
+    ? { position: "absolute", left: 8, right: 8, bottom: MENU_BOTTOM, maxHeight: "70%" }
     : { position: "absolute", left: place?.x, width: MENU_WIDTH, maxHeight: 380, ...(place?.bottom ? { bottom: place.y } : { top: place?.y }) };
   return (
     <View ref={anchor} collapsable={false}>
@@ -204,7 +206,8 @@ export function Menu({ items, children, label, title }: {
             }]}
           >
             {title ? <Label tone="muted" size="small" style={{ paddingHorizontal: 10, paddingVertical: 6 }}>{title}</Label> : null}
-            <ScrollView>
+            {/* Not Paseo's ScrollView: inside a sheet, that one scrolls the sheet behind this menu. */}
+            <ScrollView keyboardShouldPersistTaps="handled">
               {(place ? items() : []).map((item) => (
                 <Press
                   key={item.label}
@@ -232,6 +235,30 @@ export function Menu({ items, children, label, title }: {
 }
 
 const windowSize = () => Dimensions.get("window");
+
+/** The height of Android's keyboard while it is open. The app is drawn under it. */
+function useKeyboardHeight(): number {
+  const [height, setHeight] = useState(0);
+  useEffect(() => {
+    if (Platform.OS !== "android") return;
+    const shown = Keyboard.addListener("keyboardDidShow", (event) => setHeight(event.endCoordinates.height));
+    const hidden = Keyboard.addListener("keyboardDidHide", () => setHeight(0));
+    return () => {
+      shown.remove();
+      hidden.remove();
+    };
+  }, []);
+  return height;
+}
+
+/** The scrolling part of a screen. It keeps the focused field above the keyboard. */
+export function Page({ children, style }: { children: ReactNode; style: ViewStyle }) {
+  return (
+    <View style={{ flex: 1, paddingBottom: useKeyboardHeight() }}>
+      <ScrollView style={{ flex: 1 }} contentContainerStyle={style} keyboardShouldPersistTaps="handled" automaticallyAdjustKeyboardInsets>{children}</ScrollView>
+    </View>
+  );
+}
 
 export function Empty({ icon, title, body, children }: { icon: string; title: string; body: string; children?: ReactNode }) {
   const { colors } = useUi();
@@ -276,7 +303,7 @@ export function StatusMark({ thread }: { thread: Thread }) {
 }
 
 export function statusText(item: Thread): string {
-  if (item.resumeAt) return `Usage limit reached. Continues ${when(item.resumeAt)}`;
+  if (item.resumeAt && !item.resolvedAt) return `Usage limit reached. Continues ${when(item.resumeAt)}`;
   if (item.status === "starting") return "Starting";
   if (item.status === "waiting") return "Needs your answer";
   if (item.status === "failed") return item.error ?? "Failed";
@@ -308,7 +335,7 @@ export function useCall() {
         if (done) toast.show(done, { variant: "success" });
         return result as ZodOutput<Out>;
       } catch (error) {
-        toast.error(error instanceof Error ? error.message : String(error));
+        toast.error(errorText(error));
         return null;
       }
     },

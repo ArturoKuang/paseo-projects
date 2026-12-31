@@ -1,14 +1,14 @@
 import { useAgent } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { type ReactNode, useState } from "react";
-import { ScrollView, Switch, View } from "react-native";
+import { Switch, View } from "react-native";
 import type { Project, RosterEntry } from "../shared/model";
 import { deleteMemory, listMemory, projectAction, saveMemory, updateProject } from "../shared/rpc";
 import { AgentPicker, useRoster } from "./agent-picker";
 import { RepoList } from "./projects-screen";
-import { app, useThreads } from "./store";
-import { AgentIcon, Button, Empty, Field, IconButton, Label, Loader, Press, PROJECT_COLORS, PROJECT_ICONS, ProjectMark, useCall, useUi } from "./ui";
+import { app, errorText, useThreads } from "./store";
+import { AgentIcon, Button, Empty, Field, IconButton, Label, Loader, Page, Press, PROJECT_COLORS, PROJECT_ICONS, ProjectMark, useCall, useUi } from "./ui";
 
 const SECTIONS = [
   ["general", "General", "SlidersHorizontal"], ["agents", "Agents", "Waypoints"], ["environment", "Environment", "Server"],
@@ -22,7 +22,8 @@ function useSave(project: Project) {
   return (patch: Omit<Partial<Project>, "id">) => call(updateProject, { projectId: project.id, patch });
 }
 
-export function Settings({ project, onClose }: { project: Project; onClose(): void }) {
+/** `onClose` is missing on phones, where Paseo's own header goes back. */
+export function Settings({ project, onClose }: { project: Project; onClose?(): void }) {
   const { colors, compact } = useUi();
   const [section, setSection] = useState<Section>("general");
   const nav = SECTIONS.map(([id, title, icon]) => (
@@ -34,15 +35,17 @@ export function Settings({ project, onClose }: { project: Project; onClose(): vo
   const body = { general: <General project={project} />, agents: <Agents project={project} />, environment: <Environment project={project} />, memory: <Memory project={project} />, usage: <Usage project={project} />, advanced: <Advanced project={project} onClose={onClose} /> }[section];
   return (
     <View style={{ flex: 1 }}>
-      <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, height: 44 }}>
-        <IconButton name="ArrowLeft" label="Back to the project" onPress={onClose} />
-        <Label bold lines={1}>{project.name} settings</Label>
-      </View>
+      {onClose ? (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, height: 44 }}>
+          <IconButton name="ArrowLeft" label="Back to the project" onPress={onClose} />
+          <Label bold lines={1}>{project.name} settings</Label>
+        </View>
+      ) : null}
       <View style={{ flex: 1, flexDirection: compact ? "column" : "row" }}>
-        {compact ? <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }} contentContainerStyle={{ paddingHorizontal: 10, gap: 2 }}>{nav}</ScrollView> : <View style={{ width: 190, padding: 10, gap: 2 }}>{nav}</View>}
-        <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: compact ? 14 : 24, paddingTop: 10, paddingBottom: 60 }} key={section}>
+        {compact ? <ScrollView horizontal keyboardShouldPersistTaps="handled" showsHorizontalScrollIndicator={false} style={{ flexGrow: 0 }} contentContainerStyle={{ paddingHorizontal: 10, paddingTop: onClose ? 0 : 6, gap: 2 }}>{nav}</ScrollView> : <View style={{ width: 190, padding: 10, gap: 2 }}>{nav}</View>}
+        <Page style={{ padding: compact ? 14 : 24, paddingTop: 10, paddingBottom: 60 }} key={section}>
           <View style={{ maxWidth: 680, width: "100%", gap: 28 }}>{body}</View>
-        </ScrollView>
+        </Page>
       </View>
     </View>
   );
@@ -76,21 +79,24 @@ function Choice<Value extends string>({ value, options, onChange }: { value: Val
   );
 }
 
-/** A text setting with its own draft. Save and Discard show only while it differs. */
-function Draft({ label, hint, value, lines, placeholder, max, mono, onSave }: { label?: string; hint?: string; value: string; lines?: number; placeholder?: string; max?: number; mono?: boolean; onSave(value: string): Promise<unknown> }) {
-  const [draft, setDraft] = useState<string | null>(null);
+/**
+ * A text setting with its own draft. Save and Discard show only while it differs. `onSave` also gets
+ * the `version` that was current when the edit began, so a save can be refused if the text moved on.
+ */
+function Draft({ label, hint, value, version = "", lines, placeholder, max, mono, onSave }: { label?: string; hint?: string; value: string; version?: string; lines?: number; placeholder?: string; max?: number; mono?: boolean; onSave(value: string, version: string): Promise<unknown> }) {
+  const [draft, setDraft] = useState<{ text: string; version: string } | null>(null);
   const [busy, setBusy] = useState(false);
-  const text = draft ?? value;
+  const text = draft?.text ?? value;
   const over = max !== undefined && text.length > max;
   async function save() {
     setBusy(true);
-    if (await onSave(text)) setDraft(null);
+    if (await onSave(text, draft?.version ?? version)) setDraft(null);
     setBusy(false);
   }
   return (
     <View style={{ gap: 8 }}>
-      <Field label={label} value={text} onChange={setDraft} lines={lines} placeholder={placeholder} mono={mono} hint={over ? `${text.length} of ${max} characters. Shorten it to save.` : hint} />
-      {draft !== null && draft !== value ? (
+      <Field label={label} value={text} onChange={(next) => setDraft({ text: next, version: draft?.version ?? version })} lines={lines} placeholder={placeholder} mono={mono} hint={over ? `${text.length} of ${max} characters. Shorten it to save.` : hint} />
+      {text !== value ? (
         <View style={{ flexDirection: "row", gap: 8 }}>
           <Button title="Save changes" primary busy={busy} disabled={over} onPress={() => void save()} />
           <Button title="Discard" onPress={() => setDraft(null)} />
@@ -152,7 +158,7 @@ function Agents({ project }: { project: Project }) {
       </Group>
       {routing === "auto" ? (
         <Group title="Agents it can route to" hint="Edit what each one is good at to steer the routing. Changes reach the conversation when it restarts.">
-          {roster.isPending ? <Loader /> : roster.isError ? <Empty icon="CircleAlert" title="Agents could not load" body={roster.error.message} /> : roster.data.map((entry) => (
+          {roster.isPending ? <Loader /> : roster.isError ? <Empty icon="CircleAlert" title="Agents could not load" body={errorText(roster.error)} /> : roster.data.map((entry) => (
             <AgentRow key={entry.id} entry={entry}
               onToggle={() => void refresh({ excludedAgents: entry.excluded ? project.excludedAgents.filter((id) => id !== entry.id) : [...project.excludedAgents, entry.id] })}
               onNotes={(notes) => refresh({ agentNotes: { ...project.agentNotes, [entry.id]: notes } })} />
@@ -222,13 +228,13 @@ function Memory({ project }: { project: Project }) {
   const { colors } = useUi();
   const [open, setOpen] = useState<string | null>(null);
   const key = ["projects-memory", project.id];
-  const memory = useQuery({ queryKey: key, queryFn: async () => (await app().rpc(listMemory, { projectId: project.id })).files });
+  const memory = useQuery({ queryKey: key, queryFn: async () => (await app().rpc(listMemory, { projectId: project.id })).files, refetchInterval: 15_000 });
   const refresh = () => client.invalidateQueries({ queryKey: key });
   return (
     <>
       <Draft label="Goal" lines={2} value={project.goal} placeholder="What this project should achieve" onSave={(goal) => save({ goal })} />
       <Group title="Project memory" hint="Notes the project keeps on decisions, requirements, pitfalls and how you like to work. Every thread reads the MEMORY.md index.">
-        {memory.isPending ? <Loader /> : memory.isError ? <Label tone="danger">{memory.error.message}</Label> : memory.data.map((file) => (
+        {memory.isPending ? <Loader /> : memory.isError ? <Label tone="danger">{errorText(memory.error)}</Label> : memory.data.map((file) => (
           <View key={file.name} style={{ borderWidth: 1, borderColor: colors.border, borderRadius: 10 }}>
             <View style={{ flexDirection: "row", alignItems: "center" }}>
               <View style={{ flex: 1 }}>
@@ -240,7 +246,7 @@ function Memory({ project }: { project: Project }) {
               </View>
               {file.name === "MEMORY.md" ? null : <IconButton name="Trash2" label={`Delete ${file.name}`} onPress={() => void call(deleteMemory, { projectId: project.id, name: file.name }).then(refresh)} />}
             </View>
-            {open === file.name ? <View style={{ padding: 10, paddingTop: 0 }}><Draft value={file.text.trimEnd()} lines={6} mono onSave={(text) => call(saveMemory, { projectId: project.id, name: file.name, text }).then(async (result) => { await refresh(); return result; })} /></View> : null}
+            {open === file.name ? <View style={{ padding: 10, paddingTop: 0 }}><Draft value={file.text.trimEnd()} version={file.modifiedAt} lines={6} mono onSave={(text, base) => call(saveMemory, { projectId: project.id, name: file.name, text, base }).then(async (result) => { await refresh(); return result; })} /></View> : null}
           </View>
         ))}
       </Group>
@@ -274,7 +280,7 @@ function Usage({ project }: { project: Project }) {
   );
 }
 
-function Advanced({ project, onClose }: { project: Project; onClose(): void }) {
+function Advanced({ project, onClose }: { project: Project; onClose?(): void }) {
   const call = useCall();
   const [confirm, setConfirm] = useState("");
   const act = (action: "restart" | "new_conversation" | "pause" | "resume" | "archive", done: string) => () => void call(projectAction, { projectId: project.id, action }, done);
@@ -294,7 +300,7 @@ function Advanced({ project, onClose }: { project: Project; onClose(): void }) {
           <View style={{ flex: 1 }}><Field value={confirm} onChange={setConfirm} placeholder={`Type “${project.name}” to confirm`} /></View>
           <Button title="Delete" danger disabled={confirm.trim() !== project.name} onPress={() => void call(projectAction, { projectId: project.id, action: "delete" }, "Project deleted").then((result) => {
             if (!result) return;
-            onClose();
+            onClose?.();
             app().openScreen({ screenId: "projects" });
           })} />
         </View>

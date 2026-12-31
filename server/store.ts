@@ -7,6 +7,10 @@ import { type Card, type Project, type Schedule, type Snapshot, snapshot, type T
 const stateFile = snapshot.extend({
   /** Messages waiting for a coordinator to be free, by project. */
   outbox: z.record(z.string(), z.array(z.string())).default({}),
+  /** Agents that a conversation moved on from, with its project. */
+  former: z.record(z.string(), z.string()).default({}),
+  /** What the user typed and did not send, by project, with the agent whose message box holds it. */
+  drafts: z.record(z.string(), z.object({ agentId: z.string(), text: z.string(), at: z.string() })).default({}),
 });
 type State = z.infer<typeof stateFile>;
 
@@ -17,7 +21,7 @@ export function newId(prefix: string): string {
 /** Project state in one JSON file. Every write goes through `change`, which saves and publishes. */
 export async function openStore(dataDir: string) {
   const file = path.join(dataDir, "state.json");
-  let state: State = { projects: [], threads: [], schedules: [], cards: [], outbox: {} };
+  let state: State = { projects: [], threads: [], schedules: [], cards: [], outbox: {}, former: {}, drafts: {} };
   const text = await readFile(file, "utf8").catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return null;
     throw error;
