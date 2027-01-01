@@ -8,6 +8,8 @@ import { onPluginScreen, reopen } from "./store";
 export function Chat({ agentId, composer, projectId, threadId }: Pick<AgentChatProps, "agentId" | "composer"> & { projectId: string; threadId?: string }) {
   const workspaceId = useAgent(agentId, (agent) => agent.workspaceId);
   const layout = useWorkspaceLayout(workspaceId ?? "");
-  useEffect(() => () => returnAfterFile(layout, onPluginScreen, () => reopen({ projectId, threadId })), [layout, projectId, threadId]);
+  useEffect(() => () => {
+    if (workspaceId) returnAfterFile({ projectId, threadId, workspaceId }, layout, onPluginScreen, reopen);
+  }, [layout, projectId, threadId, workspaceId]);
   return <AgentChat agentId={agentId} composer={composer} />;
 }

@@ -4,6 +4,7 @@ import { useSyncExternalStore } from "react";
 import type { input as ZodInput, ZodType } from "zod";
 import type { Project, Snapshot, Thread } from "../shared/model";
 import { watch } from "../shared/rpc";
+import { handOver, returnAfterFile, takeOver } from "./file-return";
 
 export type Tab = "threads" | "context" | "schedules";
 interface View {
@@ -68,7 +69,10 @@ export function connect(client: PluginClientContext) {
     onClosed: ({ error }) => setState({ error: error ? errorText(error) : null }),
   });
   stop.ready.catch((error: Error) => setState({ error: errorText(error) }));
+  const place = takeOver();
+  if (place) returnAfterFile(place, client.workspaceLayout(place.workspaceId), onPluginScreen, reopen);
   return () => {
+    handOver();
     stop();
     host = null;
   };
