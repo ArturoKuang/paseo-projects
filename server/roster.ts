@@ -1,5 +1,8 @@
-import type { PaseoApi } from "@getpaseo/client";
+import type { PluginServerContext } from "@getpaseo/plugin/server";
 import type { AgentPick, Project, RosterEntry } from "../shared/model";
+
+// From the plugin SDK, because Paseo does not supply `@getpaseo/client` when it builds an installed plugin.
+type PaseoApi = PluginServerContext["paseo"];
 
 /** Starting guidance by model family. The user can replace any of it in project settings. */
 const STRENGTHS: readonly [RegExp, string][] = [
